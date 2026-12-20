@@ -37,27 +37,93 @@ import type {
   WomensHealthState,
   CareFacility,
 } from '../types/vitecare';
+import {
+  getNativeBridge,
+  isNativeCapacitorRuntime,
+  resolveApiUrl,
+  updateConnectionStatus,
+} from '../config/api';
+import type { SafeOfflineSyncOp } from './offlineSync';
 
-// Session token kept strictly in JS memory (never localStorage); browser persistence uses HttpOnly cookie.
+// Session token kept strictly in JS memory on web (never localStorage);
+// native Capacitor Android also mirrors the opaque token in Android MODE_PRIVATE SharedPreferences.
 let inMemorySessionToken: string | null = null;
 let inMemoryAdminToken: string | null = null;
+let nativeTokenRestored = false;
+
+function ensureNativeSessionTokenRestored(): void {
+  if (nativeTokenRestored || inMemorySessionToken) return;
+  nativeTokenRestored = true;
+  if (!isNativeCapacitorRuntime()) return;
+  try {
+    const stored = getNativeBridge()?.getStoredSessionToken?.();
+    if (stored && stored.trim().length > 0) {
+      inMemorySessionToken = stored.trim();
+    }
+  } catch {
+    // Ignore bridge access errors
+  }
+}
 
 export function setInMemorySessionToken(token: string | null): void {
   inMemorySessionToken = token;
+  nativeTokenRestored = true;
+  if (!isNativeCapacitorRuntime()) return;
+  try {
+    const bridge = getNativeBridge();
+    if (token && token.trim()) {
+      bridge?.setStoredSessionToken?.(token.trim());
+    } else {
+      bridge?.clearStoredSessionToken?.();
+    }
+  } catch {
+    // Ignore bridge access errors
+  }
 }
 
 export function setInMemoryAdminToken(token: string | null): void {
   inMemoryAdminToken = token;
 }
 
+function isBrowserOffline(): boolean {
+  return typeof navigator !== 'undefined' && navigator.onLine === false;
+}
+
+function waitMs(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 async function apiFetch<T>(
   path: string,
-  options: RequestInit & { timeoutMs?: number } = {}
+  options: RequestInit & { timeoutMs?: number; retryOnColdStart?: boolean } = {}
 ): Promise<
   | { ok: true; data: T }
-  | { ok: false; status: number; error: string; code?: string; retryAfterSeconds?: number; email?: string }
+  | {
+      ok: false;
+      status: number;
+      error: string;
+      offline?: boolean;
+      code?: string;
+      retryAfterSeconds?: number;
+      email?: string;
+    }
 > {
-  const { timeoutMs = 30_000, signal: callerSignal, ...fetchOptions } = options;
+  ensureNativeSessionTokenRestored();
+
+  if (isBrowserOffline()) {
+    const msg = 'You appear to be offline. Reconnect to sync with Vitecare.';
+    updateConnectionStatus({ online: false, wakingServer: false, serverReachable: false, lastError: msg });
+    return { ok: false, status: 0, offline: true, error: msg };
+  }
+
+  const method = (options.method || 'GET').toUpperCase();
+  const canRetry =
+    options.retryOnColdStart !== false && (method === 'GET' || method === 'HEAD');
+  const maxAttempts = canRetry ? 2 : 1;
+  const defaultTimeout = isNativeCapacitorRuntime() ? 45_000 : 35_000;
+  const { timeoutMs = defaultTimeout, signal: callerSignal, retryOnColdStart: _retry, ...fetchOptions } = options;
+
+  const targetUrl = resolveApiUrl(path);
   const headers = new Headers(fetchOptions.headers || {});
   if (!headers.has('Content-Type') && fetchOptions.body) {
     headers.set('Content-Type', 'application/json');
@@ -66,68 +132,127 @@ async function apiFetch<T>(
     headers.set('Authorization', `Bearer ${inMemorySessionToken}`);
   }
 
-  const controller = new AbortController();
-  let didTimeout = false;
-  const timer = setTimeout(() => {
-    didTimeout = true;
-    controller.abort();
-  }, timeoutMs);
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    const controller = new AbortController();
+    let didTimeout = false;
+    const timer = setTimeout(() => {
+      didTimeout = true;
+      controller.abort();
+    }, timeoutMs);
 
-  const onCallerAbort = () => controller.abort();
-  if (callerSignal) {
-    if (callerSignal.aborted) controller.abort();
-    else callerSignal.addEventListener('abort', onCallerAbort, { once: true });
-  }
+    const wakingTimer = setTimeout(() => {
+      updateConnectionStatus({ online: true, wakingServer: true });
+    }, 2_500);
 
-  try {
-    const response = await fetch(path, {
-      ...fetchOptions,
-      headers,
-      credentials: 'include',
-      signal: controller.signal,
-    });
-
-    const json = (await response.json().catch(() => ({}))) as {
-      ok?: boolean;
-      error?: string;
-      code?: string;
-      retryAfterSeconds?: number;
-      email?: string;
-    } & T;
-
-    if (!response.ok || json.ok === false) {
-      return {
-        ok: false,
-        status: response.status,
-        error: json.error || `Request failed (${response.status})`,
-        ...(json.code ? { code: json.code } : {}),
-        ...(typeof json.retryAfterSeconds === 'number'
-          ? { retryAfterSeconds: json.retryAfterSeconds }
-          : {}),
-        ...(json.email ? { email: json.email } : {}),
-      };
-    }
-
-    return { ok: true, data: json };
-  } catch (err) {
-    if (didTimeout) {
-      return {
-        ok: false,
-        status: 504,
-        error: 'The request timed out. Please check your connection and tap Retry.',
-      };
-    }
-    return {
-      ok: false,
-      status: 0,
-      error: err instanceof Error ? err.message : 'Network error connecting to Vitecare server.',
-    };
-  } finally {
-    clearTimeout(timer);
+    const onCallerAbort = () => controller.abort();
     if (callerSignal) {
-      callerSignal.removeEventListener('abort', onCallerAbort);
+      if (callerSignal.aborted) controller.abort();
+      else callerSignal.addEventListener('abort', onCallerAbort, { once: true });
+    }
+
+    try {
+      const response = await fetch(targetUrl, {
+        ...fetchOptions,
+        headers,
+        credentials: 'include',
+        signal: controller.signal,
+      });
+
+      const contentType = response.headers.get('content-type') || '';
+      const isJson = contentType.includes('application/json');
+      const json = (isJson ? await response.json().catch(() => ({})) : {}) as {
+        ok?: boolean;
+        error?: string;
+        code?: string;
+        retryAfterSeconds?: number;
+        email?: string;
+      } & T;
+
+      const isTransientGateway = response.status === 502 || response.status === 503 || response.status === 504;
+      if (isTransientGateway && attempt < maxAttempts && !callerSignal?.aborted) {
+        updateConnectionStatus({ online: true, wakingServer: true, serverReachable: false });
+        await waitMs(1_200);
+        continue;
+      }
+
+      if (!response.ok || json.ok === false) {
+        // Invalid/expired native token cleanup on 401
+        if (response.status === 401 && path !== '/api/auth/login' && path !== '/api/auth/session') {
+          updateConnectionStatus({ online: true, wakingServer: false, serverReachable: true });
+        } else {
+          updateConnectionStatus({ online: true, wakingServer: false, serverReachable: true });
+        }
+        return {
+          ok: false,
+          status: response.status,
+          error: json.error || `Request failed (${response.status})`,
+          ...(json.code ? { code: json.code } : {}),
+          ...(typeof json.retryAfterSeconds === 'number'
+            ? { retryAfterSeconds: json.retryAfterSeconds }
+            : {}),
+          ...(json.email ? { email: json.email } : {}),
+        };
+      }
+
+      updateConnectionStatus({
+        online: true,
+        wakingServer: false,
+        serverReachable: true,
+        lastError: null,
+      });
+
+      return { ok: true, data: json };
+    } catch (err) {
+      if (callerSignal?.aborted) {
+        return {
+          ok: false,
+          status: 0,
+          error: 'Request cancelled.',
+        };
+      }
+
+      if (attempt < maxAttempts && !didTimeout && !isBrowserOffline()) {
+        updateConnectionStatus({ online: true, wakingServer: true, serverReachable: false });
+        await waitMs(1_200);
+        continue;
+      }
+
+      const offlineNow = isBrowserOffline();
+      const errorMsg = offlineNow
+        ? 'You appear to be offline. Reconnect to sync with Vitecare.'
+        : didTimeout
+          ? 'Vitecare server is taking longer than expected (possibly waking up). Tap Retry to try again.'
+          : err instanceof Error
+            ? err.message
+            : 'Unable to reach the Vitecare server.';
+
+      updateConnectionStatus({
+        online: !offlineNow,
+        wakingServer: false,
+        serverReachable: false,
+        lastError: errorMsg,
+      });
+
+      return {
+        ok: false,
+        status: didTimeout ? 504 : 0,
+        offline: offlineNow,
+        error: errorMsg,
+      };
+    } finally {
+      clearTimeout(timer);
+      clearTimeout(wakingTimer);
+      if (callerSignal) {
+        callerSignal.removeEventListener('abort', onCallerAbort);
+      }
     }
   }
+
+  return {
+    ok: false,
+    status: 0,
+    error: 'Unable to reach the Vitecare server.',
+  };
 }
 
 export interface ServerUserPayload {
@@ -531,15 +656,22 @@ export const vitecareApi = {
   },
 
   async downloadDocument(id: string, filename: string): Promise<{ ok: true } | { ok: false; error: string }> {
+    ensureNativeSessionTokenRestored();
+    if (isBrowserOffline()) {
+      return { ok: false, error: 'You are offline. Reconnect to download this document.' };
+    }
     const headers = new Headers();
     if (inMemorySessionToken) {
       headers.set('Authorization', `Bearer ${inMemorySessionToken}`);
     }
     try {
-      const response = await fetch(`/api/documents/${encodeURIComponent(id)}/download`, {
-        headers,
-        credentials: 'include',
-      });
+      const response = await fetch(
+        resolveApiUrl(`/api/documents/${encodeURIComponent(id)}/download`),
+        {
+          headers,
+          credentials: 'include',
+        }
+      );
       if (!response.ok) {
         const errJson = (await response.json().catch(() => ({}))) as { error?: string };
         return { ok: false, error: errJson.error || `Download failed (${response.status})` };
@@ -716,6 +848,20 @@ export const vitecareApi = {
       body: JSON.stringify({ token, platform }),
     });
   },
+
+  pingHealth() {
+    return apiFetch<{ ok: boolean; service: string; database: string; timestamp: string }>(
+      '/api/healthz',
+      { timeoutMs: isNativeCapacitorRuntime() ? 45_000 : 30_000 }
+    );
+  },
+
+  replayOfflineSyncOp(op: SafeOfflineSyncOp) {
+    return apiFetch<Record<string, unknown>>(op.endpoint, {
+      method: op.method,
+      body: JSON.stringify(op.payload),
+    });
+  },
 };
 
 async function adminApiFetch<T>(
@@ -725,7 +871,16 @@ async function adminApiFetch<T>(
   | { ok: true; data: T }
   | { ok: false; status: number; error: string; code?: string }
 > {
-  const { timeoutMs = 25_000, signal: callerSignal, ...fetchOptions } = options;
+  if (isBrowserOffline()) {
+    return {
+      ok: false,
+      status: 0,
+      error: 'You appear to be offline. Reconnect to reach Vitecare Admin.',
+    };
+  }
+
+  const defaultTimeout = isNativeCapacitorRuntime() ? 40_000 : 30_000;
+  const { timeoutMs = defaultTimeout, signal: callerSignal, ...fetchOptions } = options;
   const headers = new Headers(fetchOptions.headers || {});
   if (!headers.has('Content-Type') && fetchOptions.body) {
     headers.set('Content-Type', 'application/json');
@@ -743,13 +898,14 @@ async function adminApiFetch<T>(
   }
 
   try {
-    const response = await fetch(path, {
+    const response = await fetch(resolveApiUrl(path), {
       ...fetchOptions,
       headers,
       credentials: 'include',
       signal: controller.signal,
     });
-    const json = (await response.json().catch(() => ({}))) as {
+    const contentType = response.headers.get('content-type') || '';
+    const json = (contentType.includes('application/json') ? await response.json().catch(() => ({})) : {}) as {
       ok?: boolean;
       error?: string;
       code?: string;
@@ -785,6 +941,8 @@ export const vitecareAdminApi = {
       authenticated: boolean;
       admin: AdminUserProfile | null;
       bootstrapRequired: boolean;
+      extraAccountAvailable?: boolean;
+      remainingBootstrapSlots?: number;
       bootstrapSecretRequired: boolean;
     }>('/api/admin/auth/status');
   },

@@ -5,8 +5,10 @@ import {
   HeartPulse,
   Home,
   MessageSquareHeart,
+  RefreshCw,
   ShieldCheck,
   UserRound,
+  WifiOff,
 } from 'lucide-react';
 import { ENABLE_TEMP_ADMIN_ENTRY } from '../config/adminEntry';
 import type { AppTab, SubView } from '../types/vitecare';
@@ -18,6 +20,10 @@ interface NavigationShellProps {
   onOpenAssistant: () => void;
   onOpenAdmin?: () => void;
   userName: string;
+  isOffline?: boolean;
+  isWakingServer?: boolean;
+  pendingSyncCount?: number;
+  onRetryConnection?: () => void;
   children: ReactNode;
 }
 
@@ -53,11 +59,16 @@ export function NavigationShell({
   onOpenAssistant,
   onOpenAdmin,
   userName,
+  isOffline = false,
+  isWakingServer = false,
+  pendingSyncCount = 0,
+  onRetryConnection,
   children,
 }: NavigationShellProps) {
   const firstName = userName.trim().split(' ')[0] || 'Friend';
 
   const isAssistantTab = activeTab === 'assistant';
+  const showConnectionNotice = isOffline || isWakingServer || pendingSyncCount > 0;
 
   return (
     <div
@@ -178,6 +189,47 @@ export function NavigationShell({
             )}
           </div>
         </header>
+      )}
+
+      {/* Conditional Offline / Server-Waking / Pending-Sync Strip */}
+      {showConnectionNotice && (
+        <div
+          role="status"
+          aria-live="polite"
+          className={`border-b px-4 py-2 text-[13px] font-medium flex flex-wrap items-center justify-between gap-2 ${
+            isOffline
+              ? 'bg-[#FBE8E8] border-[#F0C6C6] text-[#8E2416]'
+              : 'bg-[#FCE9D9] border-[#EFE1DA] text-[#7A3528]'
+          }`}
+        >
+          <div className="max-w-7xl mx-auto w-full flex flex-wrap items-center justify-between gap-2">
+            <span className="inline-flex items-center gap-2">
+              {isOffline ? (
+                <WifiOff className="w-4 h-4 shrink-0" aria-hidden="true" />
+              ) : (
+                <RefreshCw className="w-4 h-4 shrink-0 animate-spin" aria-hidden="true" />
+              )}
+              <span>
+                {isOffline
+                  ? pendingSyncCount > 0
+                    ? `Offline mode — ${pendingSyncCount} profile/preference update${pendingSyncCount === 1 ? '' : 's'} queued to sync when reconnected.`
+                    : 'You are offline. Local views remain accessible; live AI, documents, and sync need internet.'
+                  : isWakingServer
+                    ? 'Connecting to Vitecare server (waking from standby)…'
+                    : `${pendingSyncCount} update${pendingSyncCount === 1 ? '' : 's'} waiting to sync with Vitecare.`}
+              </span>
+            </span>
+            {onRetryConnection && (
+              <button
+                type="button"
+                onClick={onRetryConnection}
+                className="px-3 py-1 min-h-[30px] rounded-lg bg-white/80 hover:bg-white border border-[#E5D5CD] text-[#2A1F1D] text-[12px] font-semibold"
+              >
+                {isOffline ? 'Retry' : 'Sync Now'}
+              </button>
+            )}
+          </div>
+        </div>
       )}
 
       {/* Main Content Viewport */}

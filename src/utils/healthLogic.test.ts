@@ -24,6 +24,19 @@ import {
 import { CARE_FACILITIES } from '../data/seedData';
 import type { CareFacility } from '../types/vitecare';
 import {
+  PRODUCTION_API_ORIGIN,
+  getApiBaseUrl,
+  isNativeCapacitorRuntime,
+  resolveApiUrl,
+} from '../config/api';
+import {
+  clearSafeOfflineSyncQueue,
+  enqueueSafeOfflineSyncOp,
+  flushSafeOfflineSyncQueue,
+  getPendingOfflineSyncCount,
+  getPendingOfflineSyncOps,
+} from '../services/offlineSync';
+import {
   DEFAULT_VITA_VOICE_PREFS,
   clampPitch,
   clampRate,
@@ -415,4 +428,87 @@ test('Nigeria State -> LGA -> Community hierarchy validates LGA ownership and re
   assert.equal(okpeVp.precision, 'lga');
   assert.ok(okpeVp.lat > 5.5 && okpeVp.lat < 5.9);
   assert.ok(okpeVp.lng > 5.5 && okpeVp.lng < 6.0);
+});
+
+test('Native Capacitor API resolver uses live Render backend URL and never leaks localhost', () => {
+  const prevWindow = (globalThis as { window?: unknown }).window;
+  try {
+    (globalThis as { window?: unknown }).window = {
+      location: { protocol: 'https:', hostname: 'localhost', port: '', origin: 'https://localhost' },
+      Capacitor: { isNativePlatform: () => true },
+      dispatchEvent: () => true,
+    };
+    assert.equal(isNativeCapacitorRuntime(), true);
+    assert.equal(getApiBaseUrl(), PRODUCTION_API_ORIGIN);
+    assert.equal(resolveApiUrl('/api/auth/session'), `${PRODUCTION_API_ORIGIN}/api/auth/session`);
+    assert.equal(resolveApiUrl('api/healthz'), `${PRODUCTION_API_ORIGIN}/api/healthz`);
+
+    // Standard web session preserves same-origin relative paths
+    (globalThis as { window?: unknown }).window = {
+      location: {
+        protocol: 'https:',
+        hostname: 'vitacare-zcob.onrender.com',
+        port: '',
+        origin: 'https://vitacare-zcob.onrender.com',
+      },
+      dispatchEvent: () => true,
+    };
+    assert.equal(isNativeCapacitorRuntime(), false);
+    assert.equal(resolveApiUrl('/api/auth/session'), '/api/auth/session');
+  } finally {
+    (globalThis as { window?: unknown }).window = prevWindow;
+  }
+});
+
+test('Safe offline sync queue merges idempotent updates and flushes when connectivity returns', async () => {
+  const prevWindow = (globalThis as { window?: unknown }).window;
+  const store = new Map<string, string>();
+  try {
+    (globalThis as { window?: unknown }).window = {
+      localStorage: {
+        getItem: (k: string) => store.get(k) ?? null,
+        setItem: (k: string, v: string) => store.set(k, v),
+        removeItem: (k: string) => store.delete(k),
+      },
+      dispatchEvent: () => true,
+    };
+
+    clearSafeOfflineSyncQueue();
+    assert.equal(getPendingOfflineSyncCount(), 0);
+
+    enqueueSafeOfflineSyncOp({
+      key: 'profile_update',
+      endpoint: '/api/auth/me',
+      method: 'PUT',
+      payload: { name: 'First Edit' },
+    });
+    enqueueSafeOfflineSyncOp({
+      key: 'profile_update',
+      endpoint: '/api/auth/me',
+      method: 'PUT',
+      payload: { name: 'Latest Edit' },
+    });
+    enqueueSafeOfflineSyncOp({
+      key: 'notifications_update',
+      endpoint: '/api/auth/me',
+      method: 'PUT',
+      payload: { notifications: { medicationReminders: false } },
+    });
+
+    assert.equal(getPendingOfflineSyncCount(), 2);
+    const ops = getPendingOfflineSyncOps();
+    assert.equal(ops[0].payload.name, 'Latest Edit');
+
+    const executed: string[] = [];
+    const flushRes = await flushSafeOfflineSyncQueue(async (op) => {
+      executed.push(op.key);
+      return { ok: true, status: 200 };
+    });
+    assert.equal(flushRes.flushed, 2);
+    assert.equal(flushRes.remaining, 0);
+    assert.deepEqual(executed, ['profile_update', 'notifications_update']);
+    assert.equal(getPendingOfflineSyncCount(), 0);
+  } finally {
+    (globalThis as { window?: unknown }).window = prevWindow;
+  }
 });

@@ -14,15 +14,81 @@ import { createFamilyRouter } from './routes/family.ts';
 import { createAdminRouter } from './routes/admin.ts';
 import { createMedicalRouter } from './routes/medical.ts';
 
+const STATIC_ALLOWED_ORIGINS = new Set([
+  'https://localhost',
+  'http://localhost',
+  'capacitor://localhost',
+  'ionic://localhost',
+  'http://localhost:3000',
+  'http://127.0.0.1:3000',
+  'http://localhost:5173',
+  'https://vitacare-zcob.onrender.com',
+]);
+
+function isOriginAllowed(origin: string): boolean {
+  if (STATIC_ALLOWED_ORIGINS.has(origin)) {
+    return true;
+  }
+
+  const appUrl = process.env.APP_URL?.trim();
+  if (appUrl) {
+    try {
+      if (new URL(appUrl).origin === origin) {
+        return true;
+      }
+    } catch {
+      // Ignore malformed APP_URL
+    }
+  }
+
+  const extraOrigins = process.env.CORS_ALLOWED_ORIGINS?.split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (extraOrigins?.includes(origin)) {
+    return true;
+  }
+
+  if (/^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(origin)) {
+    return true;
+  }
+
+  if (/^https:\/\/[a-z0-9-]+\.(aistudio\.google\.com|run\.app|web\.app|onrender\.com)$/i.test(origin)) {
+    return true;
+  }
+
+  return false;
+}
+
 export function createApiApp(options: { store: VitecareStore }): express.Express {
   const app = express();
 
   app.set('trust proxy', 1);
 
-  // Baseline security headers
-  app.use((_req, res, next) => {
+  // Baseline security headers & CORS for Capacitor Android WebView + Web origins
+  app.use((req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+
+    const origin = req.headers.origin;
+    if (typeof origin === 'string' && origin.length > 0) {
+      res.setHeader('Vary', 'Origin');
+      if (isOriginAllowed(origin)) {
+        res.setHeader('Access-Control-Allow-Origin', origin);
+        res.setHeader('Access-Control-Allow-Credentials', 'true');
+        res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
+        res.setHeader(
+          'Access-Control-Allow-Headers',
+          'Content-Type, Authorization, X-Admin-Authorization, X-Requested-With'
+        );
+        res.setHeader('Access-Control-Max-Age', '86400');
+      }
+    }
+
+    if (req.method === 'OPTIONS') {
+      res.status(204).end();
+      return;
+    }
+
     next();
   });
 

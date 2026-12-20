@@ -46,6 +46,18 @@ import { AdminLoginScreen } from './components/AdminLoginScreen';
 import { AdminDashboardScreen } from './components/AdminDashboardScreen';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import {
+  getConnectionStatus,
+  getNativeBridge,
+  updateConnectionStatus,
+  type VitecareConnectionStatus,
+} from './config/api';
+import {
+  clearSafeOfflineSyncQueue,
+  enqueueSafeOfflineSyncOp,
+  flushSafeOfflineSyncQueue,
+  getPendingOfflineSyncCount,
+} from './services/offlineSync';
+import {
   serverUserToProfile,
   setInMemoryAdminToken,
   setInMemorySessionToken,
@@ -143,7 +155,19 @@ export default function App() {
   const [adminBooting, setAdminBooting] = useState<boolean>(true);
 
   const [state, setState] = useState<AppState>(() => buildGuestFallbackState(autostart));
-  const [booting, setBooting] = useState(true);
+  const [booting, setBooting] = useState(() => {
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      return false;
+    }
+    return true;
+  });
+  const [slowBoot, setSlowBoot] = useState(false);
+  const [connectionStatus, setConnectionStatus] = useState<VitecareConnectionStatus>(() =>
+    getConnectionStatus()
+  );
+  const [pendingSyncCount, setPendingSyncCount] = useState<number>(() =>
+    getPendingOfflineSyncCount()
+  );
   const [activeTab, setActiveTab] = useState<AppTab>('home');
   const [subView, setSubView] = useState<SubView>('none');
   const [activeThreadId, setActiveThreadId] = useState<string>(
@@ -261,11 +285,73 @@ export default function App() {
     return () => window.removeEventListener('popstate', onPopState);
   }, []);
 
+  const syncPendingAndRefresh = useCallback(async () => {
+    const health = await vitecareApi.pingHealth();
+    if (!health.ok) return;
+
+    if (getPendingOfflineSyncCount() > 0) {
+      await flushSafeOfflineSyncQueue((op) => vitecareApi.replayOfflineSyncOp(op));
+      setPendingSyncCount(getPendingOfflineSyncCount());
+    }
+
+    const signedIn = await hydrateAuthenticatedSession();
+    if (!signedIn) {
+      await refreshPublicPlatformData();
+    }
+  }, [hydrateAuthenticatedSession, refreshPublicPlatformData]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onOnline = () => {
+      updateConnectionStatus({ online: true });
+      void syncPendingAndRefresh();
+    };
+    const onOffline = () => {
+      updateConnectionStatus({ online: false, wakingServer: false, serverReachable: false });
+      setBooting(false);
+    };
+    const onConnChange = (event: Event) => {
+      const detail = (event as CustomEvent<VitecareConnectionStatus>).detail;
+      if (detail) setConnectionStatus(detail);
+    };
+    const onQueueChange = (event: Event) => {
+      const detail = (event as CustomEvent<{ pendingCount?: number }>).detail;
+      setPendingSyncCount(detail?.pendingCount ?? getPendingOfflineSyncCount());
+    };
+
+    window.addEventListener('online', onOnline);
+    window.addEventListener('offline', onOffline);
+    window.addEventListener('vitecare:connection', onConnChange);
+    window.addEventListener('vitecare:syncQueueChanged', onQueueChange);
+    return () => {
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('offline', onOffline);
+      window.removeEventListener('vitecare:connection', onConnChange);
+      window.removeEventListener('vitecare:syncQueueChanged', onQueueChange);
+    };
+  }, [syncPendingAndRefresh]);
+
   useEffect(() => {
     let active = true;
+    const slowTimer = window.setTimeout(() => {
+      if (active) setSlowBoot(true);
+    }, 3500);
+
     (async () => {
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        if (active) setBooting(false);
+        return;
+      }
+
       const signedIn = await hydrateAuthenticatedSession();
       if (!active) return;
+      if (signedIn && getPendingOfflineSyncCount() > 0) {
+        await flushSafeOfflineSyncQueue((op) => vitecareApi.replayOfflineSyncOp(op));
+        if (active) {
+          setPendingSyncCount(getPendingOfflineSyncCount());
+          await hydrateAuthenticatedSession();
+        }
+      }
       if (!signedIn) {
         const [intRes, contentRes, statusRes] = await Promise.all([
           vitecareApi.getIntegrationStatus(),
@@ -295,6 +381,7 @@ export default function App() {
     })();
     return () => {
       active = false;
+      window.clearTimeout(slowTimer);
     };
   }, [hydrateAuthenticatedSession]);
 
@@ -328,7 +415,8 @@ export default function App() {
     };
 
     const nativeWin = window as Window & { __VITECARE_NATIVE_FCM_TOKEN__?: string };
-    registerNativeToken(nativeWin.__VITECARE_NATIVE_FCM_TOKEN__);
+    const bridgeToken = getNativeBridge()?.getFcmToken?.();
+    registerNativeToken(nativeWin.__VITECARE_NATIVE_FCM_TOKEN__ || bridgeToken);
 
     const onNativeFcmToken = (event: Event) => {
       const custom = event as CustomEvent<{ token?: string }>;
@@ -374,6 +462,17 @@ export default function App() {
     if (nativeWin.__VITECARE_PENDING_NOTIFICATION__) {
       applyNotificationRoute(nativeWin.__VITECARE_PENDING_NOTIFICATION__);
       delete nativeWin.__VITECARE_PENDING_NOTIFICATION__;
+    }
+
+    const pendingJson = getNativeBridge()?.consumePendingNotificationJson?.();
+    if (pendingJson) {
+      try {
+        applyNotificationRoute(
+          JSON.parse(pendingJson) as { notificationType?: string; route?: string }
+        );
+      } catch {
+        // Ignore malformed bridge notification payload
+      }
     }
 
     const onNotificationTap = (event: Event) => {
@@ -857,14 +956,25 @@ export default function App() {
     setState((prev) => ({ ...prev, womensHealth: next }));
     if (!isAuthenticated) return;
 
-    await vitecareApi.updateWomensHealth({
+    const payload = {
       lastPeriodStartISO: next.lastPeriodStartISO,
       averageCycleLength: next.averageCycleLength,
       averagePeriodLength: next.averagePeriodLength,
       cycleRegularity: next.cycleRegularity,
       remindersEnabled: next.remindersEnabled,
       reminderDaysBefore: next.reminderDaysBefore,
-    });
+    };
+
+    const res = await vitecareApi.updateWomensHealth(payload);
+    if (!res.ok && (res.offline || res.status === 0)) {
+      enqueueSafeOfflineSyncOp({
+        key: 'womens_health_update',
+        endpoint: '/api/womens-health',
+        method: 'PUT',
+        payload,
+      });
+      return;
+    }
 
     if (next.logs[0]) {
       await vitecareApi.saveCycleLog(next.logs[0]);
@@ -874,7 +984,7 @@ export default function App() {
   const handleUpdateProfile = async (next: UserProfile) => {
     setState((prev) => ({ ...prev, profile: next }));
     if (!isAuthenticated) return;
-    const res = await vitecareApi.updateMe({
+    const payload = {
       name: next.name,
       age: next.age,
       bloodType: next.bloodType,
@@ -886,9 +996,17 @@ export default function App() {
       locationLga: next.locationLga ?? '',
       locationCommunity: next.locationCommunity ?? '',
       consents: next.consents,
-    });
+    };
+    const res = await vitecareApi.updateMe(payload);
     if (res.ok) {
       setState((prev) => ({ ...prev, profile: serverUserToProfile(res.data.user) }));
+    } else if (res.offline || res.status === 0) {
+      enqueueSafeOfflineSyncOp({
+        key: 'profile_update',
+        endpoint: '/api/auth/me',
+        method: 'PUT',
+        payload,
+      });
     }
   };
 
@@ -910,13 +1028,23 @@ export default function App() {
       },
     }));
     if (!isAuthenticated) return { ok: true };
-    const res = await vitecareApi.updateMe({
+    const payload = {
       locationState: cleanState,
       locationLga: cleanLga,
       locationCommunity: cleanCommunity,
-    });
+    };
+    const res = await vitecareApi.updateMe(payload);
     if (!res.ok) {
-      const errRes = res as { ok: false; error: string };
+      const errRes = res as { ok: false; error: string; offline?: boolean; status: number };
+      if (errRes.offline || errRes.status === 0) {
+        enqueueSafeOfflineSyncOp({
+          key: 'location_update',
+          endpoint: '/api/auth/me',
+          method: 'PUT',
+          payload,
+        });
+        return { ok: true };
+      }
       return { ok: false, error: errRes.error };
     }
     setState((prev) => ({ ...prev, profile: serverUserToProfile(res.data.user) }));
@@ -926,16 +1054,34 @@ export default function App() {
   const handleUpdateNotifications = async (notifications: NotificationSettings) => {
     setState((prev) => ({ ...prev, notifications }));
     if (!isAuthenticated) return;
-    await vitecareApi.updateMe({ notifications });
+    const res = await vitecareApi.updateMe({ notifications });
+    if (!res.ok && (res.offline || res.status === 0)) {
+      enqueueSafeOfflineSyncOp({
+        key: 'notifications_update',
+        endpoint: '/api/auth/me',
+        method: 'PUT',
+        payload: { notifications },
+      });
+    }
   };
 
   const handleUpdatePrivacy = async (privacy: PrivacySettings) => {
     setState((prev) => ({ ...prev, privacy }));
     if (!isAuthenticated) return;
-    await vitecareApi.updateMe({ privacy });
+    const res = await vitecareApi.updateMe({ privacy });
+    if (!res.ok && (res.offline || res.status === 0)) {
+      enqueueSafeOfflineSyncOp({
+        key: 'privacy_update',
+        endpoint: '/api/auth/me',
+        method: 'PUT',
+        payload: { privacy },
+      });
+    }
   };
 
   const handleLogout = async () => {
+    clearSafeOfflineSyncQueue();
+    setPendingSyncCount(0);
     await vitecareApi.logout();
     setInMemorySessionToken(null);
     const [intRes, contentRes, statusRes] = await Promise.all([
@@ -992,8 +1138,31 @@ export default function App() {
 
   if (booting) {
     return (
-      <div className="min-h-dvh bg-[#FFF9F6] text-[#2A1F1D] flex items-center justify-center">
-        <p className="text-[16px] font-medium text-[#5C4B47]">Loading Vitecare…</p>
+      <div className="min-h-dvh bg-[#FFF9F6] text-[#2A1F1D] flex items-center justify-center p-6">
+        <div className="max-w-sm w-full text-center space-y-4">
+          <div className="w-12 h-12 mx-auto rounded-2xl bg-[#C44736] text-white flex items-center justify-center font-bold text-lg shadow-xs">
+            V
+          </div>
+          <p className="text-[16px] font-semibold text-[#2A1F1D]">
+            {slowBoot || connectionStatus.wakingServer
+              ? 'Waking Vitecare server…'
+              : 'Loading Vitecare…'}
+          </p>
+          {slowBoot && (
+            <div className="space-y-3">
+              <p className="text-[14px] text-[#5C4B47]">
+                Our server is starting up from standby. This usually takes a few seconds.
+              </p>
+              <button
+                type="button"
+                onClick={() => setBooting(false)}
+                className="min-h-[42px] px-4 rounded-xl bg-[#FCE9D9] hover:bg-[#F7DEC8] border border-[#EFE1DA] text-[#9B2F21] text-[14px] font-semibold"
+              >
+                Continue Offline for Now
+              </button>
+            </div>
+          )}
+        </div>
       </div>
     );
   }
@@ -1025,6 +1194,10 @@ export default function App() {
       onOpenAssistant={() => handleSelectTab('assistant')}
       onOpenAdmin={handleOpenAdmin}
       userName={state.profile.name}
+      isOffline={!connectionStatus.online || (!connectionStatus.serverReachable && !connectionStatus.wakingServer)}
+      isWakingServer={connectionStatus.wakingServer}
+      pendingSyncCount={pendingSyncCount}
+      onRetryConnection={() => void syncPendingAndRefresh()}
     >
       {globalError && (
         <div

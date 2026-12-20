@@ -80,8 +80,11 @@ export function createAdminRouter(store: VitecareStore): Router {
   }));
 
   // --- Dedicated Admin Authentication (Zero hardcoded credentials, no public registration) ---
+  const MAX_BOOTSTRAP_ADMINS = 2;
+
   router.get('/admin/auth/status', asyncRoute(async (req, res) => {
     const adminCount = await store.countAdmins();
+    const remainingBootstrapSlots = Math.max(0, MAX_BOOTSTRAP_ADMINS - adminCount);
     let authenticated = false;
     let adminProfile = null;
     const token = extractAdminRequestToken(req);
@@ -100,14 +103,16 @@ export function createAdminRouter(store: VitecareStore): Router {
       authenticated,
       admin: adminProfile,
       bootstrapRequired: adminCount === 0,
+      extraAccountAvailable: adminCount === 1,
+      remainingBootstrapSlots,
       bootstrapSecretRequired: Boolean(process.env.ADMIN_BOOTSTRAP_SECRET?.trim()),
     });
   }));
 
-  // One-time First-Run Super Admin setup (locks permanently once >= 1 admin exists)
+  // Initial Super Admin setup + 1 allowed extra admin slot (locks permanently once 2 admins exist)
   router.post('/admin/auth/bootstrap', adminLoginRateLimit, asyncRoute(async (req, res) => {
     const existingCount = await store.countAdmins();
-    if (existingCount > 0) {
+    if (existingCount >= MAX_BOOTSTRAP_ADMINS) {
       await logSecurityEvent(store, {
         eventType: 'admin_bootstrap_blocked_already_initialized',
         outcome: 'denied',
@@ -115,7 +120,7 @@ export function createAdminRouter(store: VitecareStore): Router {
       });
       res.status(403).json({
         ok: false,
-        error: 'Initial Super Admin is already configured. Please sign in or ask a Super Admin to add your account.',
+        error: 'Administrator initialization is permanently locked. Please sign in or ask a Super Admin to add your account.',
       });
       return;
     }
@@ -151,13 +156,19 @@ export function createAdminRouter(store: VitecareStore): Router {
       return;
     }
 
+    const duplicate = await store.findAdminByEmail(email);
+    if (duplicate) {
+      res.status(409).json({ ok: false, error: 'An administrator with this email already exists.' });
+      return;
+    }
+
     const now = new Date().toISOString();
     const adminId = newId('adm');
     const passwordHash = await hashPassword(password);
 
     // Double-check race guard right before insert
-    if ((await store.countAdmins()) > 0) {
-      res.status(403).json({ ok: false, error: 'Initial Super Admin is already configured.' });
+    if ((await store.countAdmins()) >= MAX_BOOTSTRAP_ADMINS) {
+      res.status(403).json({ ok: false, error: 'Administrator initialization is permanently locked.' });
       return;
     }
 

@@ -23,7 +23,9 @@ export const AdminLoginScreen: React.FC<AdminLoginScreenProps> = ({
 }) => {
   const [checkingStatus, setCheckingStatus] = useState(true);
   const [bootstrapRequired, setBootstrapRequired] = useState(false);
+  const [extraAccountAvailable, setExtraAccountAvailable] = useState(false);
   const [bootstrapSecretRequired, setBootstrapSecretRequired] = useState(false);
+  const [mode, setMode] = useState<'signin' | 'create'>('signin');
 
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');
@@ -41,8 +43,12 @@ export const AdminLoginScreen: React.FC<AdminLoginScreenProps> = ({
       const res = await vitecareAdminApi.getAuthStatus();
       if (!active) return;
       if (res.ok) {
-        setBootstrapRequired(res.data.bootstrapRequired);
+        const needsFirst = Boolean(res.data.bootstrapRequired);
+        const canCreateExtra = Boolean(res.data.extraAccountAvailable);
+        setBootstrapRequired(needsFirst);
+        setExtraAccountAvailable(canCreateExtra);
         setBootstrapSecretRequired(res.data.bootstrapSecretRequired);
+        setMode(needsFirst ? 'create' : 'signin');
       } else {
         setError(res.error || 'Unable to verify administrator initialization status.');
       }
@@ -54,13 +60,15 @@ export const AdminLoginScreen: React.FC<AdminLoginScreenProps> = ({
     };
   }, []);
 
+  const isCreateMode = bootstrapRequired || (extraAccountAvailable && mode === 'create');
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
     setSubmitting(true);
 
     try {
-      if (bootstrapRequired) {
+      if (isCreateMode) {
         const res = await vitecareAdminApi.bootstrapSuperAdmin({
           name: name.trim(),
           email: email.trim(),
@@ -112,7 +120,7 @@ export const AdminLoginScreen: React.FC<AdminLoginScreenProps> = ({
         <div className="bg-white rounded-3xl border border-[#EBDCD5] shadow-sm p-6 sm:p-8">
           <div className="flex items-center gap-3 mb-5">
             <div className="w-11 h-11 rounded-2xl bg-[#FBE8E8] text-[#C44736] flex items-center justify-center shrink-0">
-              {bootstrapRequired ? (
+              {isCreateMode ? (
                 <UserPlus className="w-5 h-5" />
               ) : (
                 <ShieldCheck className="w-5 h-5" />
@@ -127,7 +135,9 @@ export const AdminLoginScreen: React.FC<AdminLoginScreenProps> = ({
                   ? 'Checking Admin Portal…'
                   : bootstrapRequired
                     ? 'Initialize First Super Admin'
-                    : 'Administrator Sign In'}
+                    : isCreateMode
+                      ? 'Create Extra Admin Account'
+                      : 'Administrator Sign In'}
               </h1>
             </div>
           </div>
@@ -138,10 +148,55 @@ export const AdminLoginScreen: React.FC<AdminLoginScreenProps> = ({
             </div>
           ) : (
             <>
+              {extraAccountAvailable && !bootstrapRequired && (
+                <div
+                  role="tablist"
+                  aria-label="Admin Portal Mode"
+                  className="grid grid-cols-2 gap-1.5 p-1 rounded-xl bg-[#FFF5F0] border border-[#EBDCD5] mb-5"
+                >
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={mode === 'signin'}
+                    onClick={() => {
+                      setError(null);
+                      setMode('signin');
+                    }}
+                    className={`min-h-[38px] rounded-lg text-xs font-semibold transition-colors ${
+                      mode === 'signin'
+                        ? 'bg-white text-[#252024] shadow-xs border border-[#EBDCD5]'
+                        : 'text-[#5E5258] hover:text-[#252024]'
+                    }`}
+                  >
+                    Sign In
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={mode === 'create'}
+                    onClick={() => {
+                      setError(null);
+                      setMode('create');
+                    }}
+                    className={`min-h-[38px] rounded-lg text-xs font-semibold transition-colors ${
+                      mode === 'create'
+                        ? 'bg-[#C44736] text-white shadow-xs'
+                        : 'text-[#C44736] hover:bg-[#FBE8E8]'
+                    }`}
+                  >
+                    Create Extra Account (1 left)
+                  </button>
+                </div>
+              )}
+
               <p className="text-sm text-[#5E5258] leading-relaxed mb-6">
                 {bootstrapRequired
-                  ? 'No administrator accounts exist yet. Create the initial Super Admin account to unlock the operations console. Once created, public initialization permanently locks.'
-                  : 'Authorized Vitecare administrators only. Public registration is disabled — new staff or admin accounts can only be added internally by a Super Admin.'}
+                  ? 'No administrator accounts exist yet. Create the initial Super Admin account to unlock the operations console.'
+                  : isCreateMode
+                    ? '1 extra administrator creation slot is available on this admin page. Once this extra Super Admin account is created, public setup permanently locks.'
+                    : extraAccountAvailable
+                      ? 'Sign in with your administrator credentials, or switch above to create 1 extra administrator account.'
+                      : 'Authorized Vitecare administrators only. Public registration is disabled — new staff or admin accounts can only be added internally by a Super Admin.'}
               </p>
 
               {error && (
@@ -155,13 +210,13 @@ export const AdminLoginScreen: React.FC<AdminLoginScreenProps> = ({
               )}
 
               <form onSubmit={handleSubmit} className="space-y-4">
-                {bootstrapRequired && (
+                {isCreateMode && (
                   <div>
                     <label
                       htmlFor="admin-name"
                       className="block text-xs font-semibold uppercase tracking-wide text-[#5E5258] mb-1.5"
                     >
-                      Super Admin Full Name
+                      Administrator Full Name
                     </label>
                     <input
                       id="admin-name"
@@ -201,15 +256,15 @@ export const AdminLoginScreen: React.FC<AdminLoginScreenProps> = ({
                     htmlFor="admin-password"
                     className="block text-xs font-semibold uppercase tracking-wide text-[#5E5258] mb-1.5"
                   >
-                    Password {bootstrapRequired ? '(minimum 10 characters)' : ''}
+                    Password {isCreateMode ? '(minimum 10 characters)' : ''}
                   </label>
                   <div className="relative">
                     <input
                       id="admin-password"
                       type={showPassword ? 'text' : 'password'}
                       required
-                      minLength={bootstrapRequired ? 10 : 1}
-                      autoComplete={bootstrapRequired ? 'new-password' : 'current-password'}
+                      minLength={isCreateMode ? 10 : 1}
+                      autoComplete={isCreateMode ? 'new-password' : 'current-password'}
                       value={password}
                       onChange={(e) => setPassword(e.target.value)}
                       placeholder="Enter administrator password"
@@ -226,7 +281,7 @@ export const AdminLoginScreen: React.FC<AdminLoginScreenProps> = ({
                   </div>
                 </div>
 
-                {bootstrapRequired && bootstrapSecretRequired && (
+                {isCreateMode && bootstrapSecretRequired && (
                   <div>
                     <label
                       htmlFor="admin-bootstrap-secret"
@@ -256,12 +311,14 @@ export const AdminLoginScreen: React.FC<AdminLoginScreenProps> = ({
                 >
                   <Lock className="w-4 h-4" />
                   {submitting
-                    ? bootstrapRequired
-                      ? 'Creating Super Admin…'
+                    ? isCreateMode
+                      ? 'Creating Admin Account…'
                       : 'Signing In…'
                     : bootstrapRequired
                       ? 'Create Super Admin & Enter Console'
-                      : 'Sign In to Admin Console'}
+                      : isCreateMode
+                        ? 'Create Extra Admin & Enter Console'
+                        : 'Sign In to Admin Console'}
                 </button>
               </form>
             </>

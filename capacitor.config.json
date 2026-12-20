@@ -2,7 +2,19 @@
   "appId": "com.vitecare.app",
   "appName": "Vitecare",
   "webDir": "dist",
+  "backgroundColor": "#FFF9F6",
   "server": {
-    "androidScheme": "https"
+    "androidScheme": "https",
+    "allowNavigation": [
+      "vitacare-zcob.onrender.com",
+      "*.onrender.com",
+      "checkout.paystack.com",
+      "*.paystack.co",
+      "js.paystack.co",
+      "maps.googleapis.com",
+      "*.googleapis.com",
+      "fonts.googleapis.com",
+      "fonts.gstatic.com"
+    ]
   }
 }

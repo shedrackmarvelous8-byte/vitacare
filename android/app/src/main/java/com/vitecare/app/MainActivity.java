@@ -12,10 +12,15 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.util.Log;
+import android.webkit.CookieManager;
+import android.webkit.JavascriptInterface;
+import android.webkit.RenderProcessGoneDetail;
 import android.webkit.WebView;
 import androidx.core.app.ActivityCompat;
 import androidx.core.content.ContextCompat;
 import com.getcapacitor.BridgeActivity;
+import com.getcapacitor.WebViewListener;
+import com.google.firebase.FirebaseApp;
 import com.google.firebase.messaging.FirebaseMessaging;
 import org.json.JSONObject;
 
@@ -24,14 +29,68 @@ public class MainActivity extends BridgeActivity {
     private static final int REQUEST_CODE_POST_NOTIFICATIONS = 1001;
     public static final String PREFS_NAME = "vitecare_fcm_prefs";
     public static final String KEY_FCM_TOKEN = "fcm_token";
+    private static final String KEY_SESSION_TOKEN = "session_token";
 
     private String pendingToken;
     private String pendingNotificationType;
     private String pendingNotificationRoute;
 
+    private final class VitecareNativeBridge {
+        @JavascriptInterface
+        public String getStoredSessionToken() {
+            String token = getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getString(KEY_SESSION_TOKEN, "");
+            return token != null ? token : "";
+        }
+
+        @JavascriptInterface
+        public void setStoredSessionToken(String token) {
+            String clean = token != null ? token.trim() : "";
+            getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+                .edit()
+                .putString(KEY_SESSION_TOKEN, clean)
+                .apply();
+        }
+
+        @JavascriptInterface
+        public void clearStoredSessionToken() {
+            getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+                .edit()
+                .remove(KEY_SESSION_TOKEN)
+                .apply();
+        }
+
+        @JavascriptInterface
+        public String getFcmToken() {
+            if (pendingToken != null && !pendingToken.isEmpty()) {
+                return pendingToken;
+            }
+            String saved = getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getString(KEY_FCM_TOKEN, "");
+            return saved != null ? saved : "";
+        }
+
+        @JavascriptInterface
+        public String consumePendingNotificationJson() {
+            if ((pendingNotificationType == null || pendingNotificationType.isEmpty()) &&
+                (pendingNotificationRoute == null || pendingNotificationRoute.isEmpty())) {
+                return "";
+            }
+            try {
+                JSONObject json = new JSONObject();
+                json.put("notificationType", pendingNotificationType != null ? pendingNotificationType : "");
+                json.put("route", pendingNotificationRoute != null ? pendingNotificationRoute : "");
+                pendingNotificationType = null;
+                pendingNotificationRoute = null;
+                return json.toString();
+            } catch (Exception ex) {
+                return "";
+            }
+        }
+    }
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        configureWebViewAndCookies();
         ensureNotificationChannel();
         requestNotificationPermissionIfNeeded();
         extractNotificationExtras(getIntent());
@@ -50,6 +109,18 @@ public class MainActivity extends BridgeActivity {
     }
 
     @Override
+    public void onPause() {
+        flushCookiesSafely();
+        super.onPause();
+    }
+
+    @Override
+    public void onStop() {
+        flushCookiesSafely();
+        super.onStop();
+    }
+
+    @Override
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         setIntent(intent);
@@ -64,6 +135,58 @@ public class MainActivity extends BridgeActivity {
             boolean granted = grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED;
             dispatchPermissionStatusToWeb(granted);
             fetchAndPublishFcmToken();
+        }
+    }
+
+    private void configureWebViewAndCookies() {
+        try {
+            if (getBridge() == null) return;
+            WebView webView = getBridge().getWebView();
+            if (webView == null) return;
+
+            CookieManager cookieManager = CookieManager.getInstance();
+            cookieManager.setAcceptCookie(true);
+            cookieManager.setAcceptThirdPartyCookies(webView, true);
+
+            webView.addJavascriptInterface(new VitecareNativeBridge(), "VitecareNative");
+
+            getBridge().addWebViewListener(new WebViewListener() {
+                @Override
+                public void onPageLoaded(WebView view) {
+                    if (pendingToken != null && !pendingToken.isEmpty()) {
+                        dispatchTokenToWeb(pendingToken);
+                    }
+                    if ((pendingNotificationType != null && !pendingNotificationType.isEmpty()) ||
+                        (pendingNotificationRoute != null && !pendingNotificationRoute.isEmpty())) {
+                        dispatchNotificationTapToWeb(pendingNotificationType, pendingNotificationRoute);
+                    }
+                }
+
+                @Override
+                public boolean onRenderProcessGone(WebView view, RenderProcessGoneDetail detail) {
+                    Log.w(TAG, "WebView render process exited; reloading bridge URL");
+                    runOnUiThread(() -> {
+                        try {
+                            if (getBridge() != null && getBridge().getAppUrl() != null) {
+                                view.loadUrl(getBridge().getAppUrl());
+                            }
+                        } catch (Exception ex) {
+                            Log.w(TAG, "Failed to reload after render process exit", ex);
+                        }
+                    });
+                    return true;
+                }
+            });
+        } catch (Throwable t) {
+            Log.w(TAG, "Unable to configure WebView cookies or native bridge", t);
+        }
+    }
+
+    private void flushCookiesSafely() {
+        try {
+            CookieManager.getInstance().flush();
+        } catch (Throwable t) {
+            Log.w(TAG, "Unable to flush WebView cookies", t);
         }
     }
 
@@ -97,6 +220,9 @@ public class MainActivity extends BridgeActivity {
 
     private void fetchAndPublishFcmToken() {
         try {
+            if (FirebaseApp.getApps(this).isEmpty()) {
+                FirebaseApp.initializeApp(this);
+            }
             FirebaseMessaging.getInstance()
                 .getToken()
                 .addOnCompleteListener(task -> {
@@ -115,7 +241,7 @@ public class MainActivity extends BridgeActivity {
                         .apply();
                     dispatchTokenToWeb(token);
                 });
-        } catch (Exception ex) {
+        } catch (Throwable ex) {
             Log.w(TAG, "Unable to initialize FirebaseMessaging token", ex);
         }
     }

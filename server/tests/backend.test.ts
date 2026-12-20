@@ -1347,8 +1347,50 @@ test('Admin auth & RBAC: first-run Super Admin bootstrap locks permanently, isol
     assert.equal(bootJson.admin.role, 'super_admin');
     assert.ok(bootJson.adminSessionToken);
 
-    // 4. Second bootstrap attempt is permanently blocked (403)
-    const secondBoot = await fetch(`${ctx.baseUrl}/api/admin/auth/bootstrap`, {
+    // 4. First bootstrap leaves 1 extra admin slot open, rejects duplicate email (409), allows 1 extra admin, then permanently locks (403)
+    const statusAfterFirst = await fetch(`${ctx.baseUrl}/api/admin/auth/status`);
+    const statusAfterFirstJson = (await statusAfterFirst.json()) as {
+      bootstrapRequired: boolean;
+      extraAccountAvailable: boolean;
+      remainingBootstrapSlots: number;
+    };
+    assert.equal(statusAfterFirstJson.bootstrapRequired, false);
+    assert.equal(statusAfterFirstJson.extraAccountAvailable, true);
+    assert.equal(statusAfterFirstJson.remainingBootstrapSlots, 1);
+
+    const dupBoot = await fetch(`${ctx.baseUrl}/api/admin/auth/bootstrap`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: 'Duplicate Super Admin',
+        email: 'superadmin@vitecare.test',
+        password: 'SuperAdminPassword2026!',
+      }),
+    });
+    assert.equal(dupBoot.status, 409);
+
+    const extraBoot = await fetch(`${ctx.baseUrl}/api/admin/auth/bootstrap`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: 'Backup Super Admin',
+        email: 'backup-admin@vitecare.test',
+        password: 'BackupAdminPassword2026!',
+      }),
+    });
+    assert.equal(extraBoot.status, 201);
+
+    const statusAfterSecond = await fetch(`${ctx.baseUrl}/api/admin/auth/status`);
+    const statusAfterSecondJson = (await statusAfterSecond.json()) as {
+      bootstrapRequired: boolean;
+      extraAccountAvailable: boolean;
+      remainingBootstrapSlots: number;
+    };
+    assert.equal(statusAfterSecondJson.bootstrapRequired, false);
+    assert.equal(statusAfterSecondJson.extraAccountAvailable, false);
+    assert.equal(statusAfterSecondJson.remainingBootstrapSlots, 0);
+
+    const thirdBoot = await fetch(`${ctx.baseUrl}/api/admin/auth/bootstrap`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -1357,7 +1399,7 @@ test('Admin auth & RBAC: first-run Super Admin bootstrap locks permanently, isol
         password: 'RoguePassword2026!',
       }),
     });
-    assert.equal(secondBoot.status, 403);
+    assert.equal(thirdBoot.status, 403);
 
     const superHeaders = {
       'Content-Type': 'application/json',
@@ -1933,6 +1975,51 @@ test('Paystack checkout initialization, ownership verification, and strict charg
     else process.env.PAYSTACK_SECRET_KEY = prevSecret;
     if (prevPublic === undefined) delete process.env.PAYSTACK_PUBLIC_KEY;
     else process.env.PAYSTACK_PUBLIC_KEY = prevPublic;
+    await ctx.cleanup();
+  }
+});
+
+test('CORS middleware enables Capacitor Android & Render origins while blocking untrusted origins', async () => {
+  const ctx = await startTestServer();
+  try {
+    for (const origin of [
+      'https://localhost',
+      'capacitor://localhost',
+      'https://vitacare-zcob.onrender.com',
+    ]) {
+      const preflight = await fetch(`${ctx.baseUrl}/api/auth/login`, {
+        method: 'OPTIONS',
+        headers: {
+          Origin: origin,
+          'Access-Control-Request-Method': 'POST',
+          'Access-Control-Request-Headers': 'Content-Type, Authorization',
+        },
+      });
+      assert.equal(preflight.status, 204);
+      assert.equal(preflight.headers.get('access-control-allow-origin'), origin);
+      assert.equal(preflight.headers.get('access-control-allow-credentials'), 'true');
+      assert.ok(
+        preflight.headers.get('access-control-allow-headers')?.includes('X-Admin-Authorization')
+      );
+
+      const getRes = await fetch(`${ctx.baseUrl}/api/medical/status`, {
+        headers: { Origin: origin },
+      });
+      assert.equal(getRes.status, 200);
+      assert.equal(getRes.headers.get('access-control-allow-origin'), origin);
+      assert.equal(getRes.headers.get('access-control-allow-credentials'), 'true');
+    }
+
+    const untrustedPreflight = await fetch(`${ctx.baseUrl}/api/auth/login`, {
+      method: 'OPTIONS',
+      headers: {
+        Origin: 'https://untrusted.example.com',
+        'Access-Control-Request-Method': 'POST',
+      },
+    });
+    assert.equal(untrustedPreflight.status, 204);
+    assert.equal(untrustedPreflight.headers.get('access-control-allow-origin'), null);
+  } finally {
     await ctx.cleanup();
   }
 });
