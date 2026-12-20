@@ -1,0 +1,222 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 2 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && isValidId(userId) && request.auth.uid == userId;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidUserAccount(data, userId) {
+      return data.keys().hasAll(['uid', 'name', 'email', 'planTier', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'uid', 'name', 'email', 'age', 'bloodType', 'heightCm', 'weightKg',
+          'emergencyContactName', 'emergencyContactPhone', 'planTier',
+          'consents', 'notifications', 'privacy', 'createdAt', 'updatedAt'
+        ])
+        && data.uid is string && data.uid == userId && isValidId(data.uid)
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 120
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 180
+        && data.planTier == 'free'
+        && (!('age' in data) || (data.age is int && data.age >= 1 && data.age <= 120))
+        && (!('bloodType' in data) || (data.bloodType is string && data.bloodType.size() <= 16))
+        && (!('heightCm' in data) || (data.heightCm is number && data.heightCm >= 40 && data.heightCm <= 250))
+        && (!('weightKg' in data) || (data.weightKg is number && data.weightKg >= 2 && data.weightKg <= 350))
+        && (!('emergencyContactName' in data) || (data.emergencyContactName is string && data.emergencyContactName.size() <= 120))
+        && (!('emergencyContactPhone' in data) || (data.emergencyContactPhone is string && data.emergencyContactPhone.size() <= 40))
+        && (!('consents' in data) || data.consents is map)
+        && (!('notifications' in data) || data.notifications is map)
+        && (!('privacy' in data) || data.privacy is map);
+    }
+
+    function isValidAllergy(data, userId) {
+      return data.keys().hasAll(['ownerId', 'allergen', 'reaction', 'severity', 'recordedDate', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'allergen', 'reaction', 'severity', 'recordedDate', 'createdAt', 'updatedAt'])
+        && data.ownerId is string && data.ownerId == userId
+        && data.allergen is string && data.allergen.size() >= 1 && data.allergen.size() <= 120
+        && data.reaction is string && data.reaction.size() >= 1 && data.reaction.size() <= 300
+        && data.severity in ['Mild', 'Moderate', 'Severe']
+        && data.recordedDate is string && data.recordedDate.size() <= 16 && data.recordedDate.matches('^\\d{4}-\\d{2}-\\d{2}$');
+    }
+
+    function isValidMedication(data, userId) {
+      return data.keys().hasAll(['ownerId', 'name', 'dosage', 'schedule', 'active', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'name', 'dosage', 'schedule', 'purpose', 'active', 'createdAt', 'updatedAt'])
+        && data.ownerId is string && data.ownerId == userId
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 120
+        && data.dosage is string && data.dosage.size() >= 1 && data.dosage.size() <= 80
+        && data.schedule is string && data.schedule.size() >= 1 && data.schedule.size() <= 120
+        && (!('purpose' in data) || (data.purpose is string && data.purpose.size() <= 200))
+        && data.active is bool;
+    }
+
+    function isValidWomensHealthProfile(data, userId) {
+      return data.keys().hasAll(['ownerId', 'lastPeriodStartISO', 'averageCycleLength', 'averagePeriodLength', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'ownerId', 'lastPeriodStartISO', 'averageCycleLength', 'averagePeriodLength',
+          'cycleRegularity', 'remindersEnabled', 'reminderDaysBefore', 'createdAt', 'updatedAt'
+        ])
+        && data.ownerId is string && data.ownerId == userId
+        && data.lastPeriodStartISO is string && data.lastPeriodStartISO.size() <= 16 && data.lastPeriodStartISO.matches('^\\d{4}-\\d{2}-\\d{2}$')
+        && data.averageCycleLength is int && data.averageCycleLength >= 21 && data.averageCycleLength <= 45
+        && data.averagePeriodLength is int && data.averagePeriodLength >= 2 && data.averagePeriodLength <= 10
+        && (!('cycleRegularity' in data) || data.cycleRegularity in ['Regular', 'Variable', 'Irregular'])
+        && (!('remindersEnabled' in data) || data.remindersEnabled is bool)
+        && (!('reminderDaysBefore' in data) || (data.reminderDaysBefore is int && data.reminderDaysBefore >= 1 && data.reminderDaysBefore <= 7));
+    }
+
+    function isValidCycleLog(data, userId) {
+      return data.keys().hasAll(['ownerId', 'dateISO', 'flow', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'dateISO', 'flow', 'symptoms', 'notes', 'createdAt', 'updatedAt'])
+        && data.ownerId is string && data.ownerId == userId
+        && data.dateISO is string && data.dateISO.size() <= 16 && data.dateISO.matches('^\\d{4}-\\d{2}-\\d{2}$')
+        && data.flow in ['None', 'Light', 'Medium', 'Heavy']
+        && (!('symptoms' in data) || (data.symptoms is list && data.symptoms.size() <= 15 && (data.symptoms.size() == 0 || data.symptoms[0] is string)))
+        && (!('notes' in data) || (data.notes is string && data.notes.size() <= 600));
+    }
+
+    function isValidMedicalDocument(data, userId) {
+      return data.keys().hasAll(['ownerId', 'originalName', 'storageProvider', 'mimeType', 'sizeBytes', 'documentType', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'ownerId', 'originalName', 'storageProvider', 'cloudinaryPublicId',
+          'mimeType', 'sizeBytes', 'documentType', 'ocrText', 'createdAt', 'updatedAt'
+        ])
+        && data.ownerId is string && data.ownerId == userId
+        && data.originalName is string && data.originalName.size() >= 1 && data.originalName.size() <= 160
+        && data.storageProvider in ['cloudinary', 'cloudinary-pending']
+        && (!('cloudinaryPublicId' in data) || (data.cloudinaryPublicId is string && data.cloudinaryPublicId.size() <= 240))
+        && data.mimeType is string && data.mimeType.size() <= 80
+        && data.sizeBytes is int && data.sizeBytes > 0 && data.sizeBytes <= 5242880
+        && data.documentType in ['lab-report', 'prescription', 'imaging', 'symptom-photo', 'other']
+        && (!('ocrText' in data) || (data.ocrText is string && data.ocrText.size() <= 4000));
+    }
+
+    match /users/{userId} {
+      allow get: if isOwner(userId);
+      allow list: if false;
+      allow create: if isOwner(userId) && isVerifiedUser()
+        && isValidUserAccount(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isOwner(userId) && isVerifiedUser()
+        && isValidUserAccount(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().planTier == existing().planTier
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'name', 'age', 'bloodType', 'heightCm', 'weightKg',
+          'emergencyContactName', 'emergencyContactPhone',
+          'consents', 'notifications', 'privacy', 'updatedAt'
+        ]);
+      allow delete: if isOwner(userId) && isVerifiedUser();
+
+      match /allergies/{allergyId} {
+        allow get: if isOwner(userId) && isValidId(allergyId);
+        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isOwner(userId) && isVerifiedUser() && isValidId(allergyId)
+          && isValidAllergy(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isOwner(userId) && isVerifiedUser() && isValidId(allergyId)
+          && isValidAllergy(incoming(), userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['allergen', 'reaction', 'severity', 'recordedDate', 'updatedAt']);
+        allow delete: if isOwner(userId) && isVerifiedUser() && isValidId(allergyId);
+      }
+
+      match /medications/{medicationId} {
+        allow get: if isOwner(userId) && isValidId(medicationId);
+        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isOwner(userId) && isVerifiedUser() && isValidId(medicationId)
+          && isValidMedication(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isOwner(userId) && isVerifiedUser() && isValidId(medicationId)
+          && isValidMedication(incoming(), userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'dosage', 'schedule', 'purpose', 'active', 'updatedAt']);
+        allow delete: if isOwner(userId) && isVerifiedUser() && isValidId(medicationId);
+      }
+
+      match /womensHealth/{profileId} {
+        allow get: if isOwner(userId) && isValidId(profileId);
+        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isOwner(userId) && isVerifiedUser() && isValidId(profileId)
+          && isValidWomensHealthProfile(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isOwner(userId) && isVerifiedUser() && isValidId(profileId)
+          && isValidWomensHealthProfile(incoming(), userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'lastPeriodStartISO', 'averageCycleLength', 'averagePeriodLength',
+            'cycleRegularity', 'remindersEnabled', 'reminderDaysBefore', 'updatedAt'
+          ]);
+        allow delete: if isOwner(userId) && isVerifiedUser() && isValidId(profileId);
+      }
+
+      match /cycleLogs/{logId} {
+        allow get: if isOwner(userId) && isValidId(logId);
+        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isOwner(userId) && isVerifiedUser() && isValidId(logId)
+          && isValidCycleLog(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isOwner(userId) && isVerifiedUser() && isValidId(logId)
+          && isValidCycleLog(incoming(), userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['flow', 'symptoms', 'notes', 'updatedAt']);
+        allow delete: if isOwner(userId) && isVerifiedUser() && isValidId(logId);
+      }
+
+      match /documents/{documentId} {
+        allow get: if isOwner(userId) && isValidId(documentId);
+        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isOwner(userId) && isVerifiedUser() && isValidId(documentId)
+          && isValidMedicalDocument(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isOwner(userId) && isVerifiedUser() && isValidId(documentId)
+          && isValidMedicalDocument(incoming(), userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['documentType', 'ocrText', 'updatedAt']);
+        allow delete: if isOwner(userId) && isVerifiedUser() && isValidId(documentId);
+      }
+    }
+  }
+}

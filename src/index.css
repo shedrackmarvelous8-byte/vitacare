@@ -1,0 +1,67 @@
+@import "tailwindcss";
+@import "leaflet/dist/leaflet.css";
+
+@theme {
+  --font-display: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
+  --font-sans: "DM Sans", system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, monospace;
+
+  --color-warm-white: #FFF9F6;
+  --color-soft-blush: #FBE8E8;
+  --color-gentle-peach: #FCE9D9;
+  --color-soft-cream: #F7EEDC;
+  --color-soft-coral: #E06250;
+  --color-coral-deep: #C44736;
+  --color-coral-tint: #FDF0ED;
+  --color-ink-primary: #2A1F1D;
+  --color-ink-secondary: #5C4B47;
+  --color-ink-muted: #7D6B67;
+  --color-hairline: #EFE1DA;
+}
+
+@layer base {
+  html {
+    background-color: #FFF9F6;
+    color: #2A1F1D;
+    font-family: var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+  }
+
+  body {
+    background-color: #FFF9F6;
+    color: #2A1F1D;
+    margin: 0;
+    min-height: 100dvh;
+    overflow-x: hidden;
+  }
+
+  h1, h2, h3, h4 {
+    font-family: var(--font-display);
+    text-wrap: balance;
+  }
+
+  button:not(:disabled),
+  a[href],
+  select:not(:disabled) {
+    cursor: pointer;
+  }
+
+  :focus-visible {
+    outline: 2px solid #C44736;
+    outline-offset: 2px;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

@@ -1,0 +1,1161 @@
+import { useCallback, useEffect, useState } from 'react';
+import type {
+  AdminUserProfile,
+  AllergyRecord,
+  AppTab,
+  AssistantAttachment,
+  ConversationThread,
+  FamilyMemberItem,
+  HealthContentItem,
+  HealthTimelineEvent,
+  IntegrationReadinessItem,
+  MedicalDocumentItem,
+  MedicalHistoryItem,
+  MedicationRecord,
+  NotificationSettings,
+  PaymentTransactionSummary,
+  PlatformSettingsSummary,
+  PrivacySettings,
+  SubscriptionPlanCatalog,
+  SubscriptionStatusSummary,
+  SubView,
+  TestResultRecord,
+  UserEntitlementsSummary,
+  UserProfile,
+  WomensHealthState,
+} from './types/vitecare';
+import {
+  DEFAULT_USER_PROFILE,
+  INITIAL_ALLERGIES,
+  INITIAL_CONVERSATIONS,
+  INITIAL_MEDICAL_HISTORY,
+  INITIAL_MEDICATIONS,
+  INITIAL_TEST_RESULTS,
+  INITIAL_WOMENS_HEALTH,
+} from './data/seedData';
+import { NavigationShell } from './components/NavigationShell';
+import { WelcomeOnboarding } from './components/WelcomeOnboarding';
+import { HomeDashboard } from './components/HomeDashboard';
+import { AIAssistantScreen } from './components/AIAssistantScreen';
+import { MyHealthScreen } from './components/MyHealthScreen';
+import { WomensHealthScreen } from './components/WomensHealthScreen';
+import { NearbyCareScreen } from './components/NearbyCareScreen';
+import { ProfileSettingsScreen } from './components/ProfileSettingsScreen';
+import { PremiumScreen } from './components/PremiumScreen';
+import { AdminLoginScreen } from './components/AdminLoginScreen';
+import { AdminDashboardScreen } from './components/AdminDashboardScreen';
+import { ErrorBoundary } from './components/ErrorBoundary';
+import {
+  serverUserToProfile,
+  setInMemoryAdminToken,
+  setInMemorySessionToken,
+  vitecareAdminApi,
+  vitecareApi,
+} from './services/apiClient';
+
+interface AppState {
+  profile: UserProfile;
+  conversations: ConversationThread[];
+  allergies: AllergyRecord[];
+  medications: MedicationRecord[];
+  history: MedicalHistoryItem[];
+  testResults: TestResultRecord[];
+  documents: MedicalDocumentItem[];
+  timelineEvents: HealthTimelineEvent[];
+  womensHealth: WomensHealthState;
+  notifications: NotificationSettings;
+  privacy: PrivacySettings;
+  familyMembers: FamilyMemberItem[];
+  integrations: IntegrationReadinessItem[];
+  subscription: SubscriptionStatusSummary | null;
+  entitlements: UserEntitlementsSummary | null;
+  subscriptionCatalog: SubscriptionPlanCatalog | null;
+  paymentTransactions: PaymentTransactionSummary[];
+  paystackConfigured: boolean;
+  paystackPublicKeyConfigured: boolean;
+  paystackMissingEnvVars: string[];
+  healthContent: HealthContentItem[];
+  platformStatus: PlatformSettingsSummary | null;
+}
+
+function buildGuestFallbackState(onboarded: boolean): AppState {
+  return {
+    profile: {
+      ...DEFAULT_USER_PROFILE,
+      accountMode: 'guest',
+      onboarded,
+    },
+    conversations: INITIAL_CONVERSATIONS,
+    allergies: INITIAL_ALLERGIES,
+    medications: INITIAL_MEDICATIONS,
+    history: INITIAL_MEDICAL_HISTORY,
+    testResults: INITIAL_TEST_RESULTS,
+    documents: [],
+    timelineEvents: [],
+    womensHealth: INITIAL_WOMENS_HEALTH,
+    notifications: {
+      medicationReminders: true,
+      appointmentAlerts: true,
+      cyclePredictions: true,
+      educationalDigest: false,
+    },
+    privacy: {
+      shareAnonymizedInsights: false,
+      biometricAppLock: false,
+      autoClearChatAfter30Days: true,
+    },
+    familyMembers: [],
+    integrations: [],
+    subscription: null,
+    entitlements: null,
+    subscriptionCatalog: null,
+    paymentTransactions: [],
+    paystackConfigured: false,
+    paystackPublicKeyConfigured: false,
+    paystackMissingEnvVars: ['PAYSTACK_SECRET_KEY', 'PAYSTACK_PUBLIC_KEY'],
+    healthContent: [],
+    platformStatus: null,
+  };
+}
+
+function readFileAsBase64(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = typeof reader.result === 'string' ? reader.result : '';
+      resolve(result);
+    };
+    reader.onerror = () => reject(new Error('Unable to read selected file.'));
+    reader.readAsDataURL(file);
+  });
+}
+
+export default function App() {
+  const autostart =
+    typeof window !== 'undefined' &&
+    new URLSearchParams(window.location.search).get('autostart') === '1';
+
+  const [isAdminRoute, setIsAdminRoute] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    return window.location.pathname === '/admin' || window.location.pathname.startsWith('/admin/');
+  });
+  const [adminProfile, setAdminProfile] = useState<AdminUserProfile | null>(null);
+  const [adminBooting, setAdminBooting] = useState<boolean>(true);
+
+  const [state, setState] = useState<AppState>(() => buildGuestFallbackState(autostart));
+  const [booting, setBooting] = useState(true);
+  const [activeTab, setActiveTab] = useState<AppTab>('home');
+  const [subView, setSubView] = useState<SubView>('none');
+  const [activeThreadId, setActiveThreadId] = useState<string>(
+    () => INITIAL_CONVERSATIONS[0]?.id || 'thread-1'
+  );
+  const [assistantPrefill, setAssistantPrefill] = useState<string | undefined>(undefined);
+  const [globalError, setGlobalError] = useState('');
+
+  const isAuthenticated = state.profile.accountMode === 'signed-in';
+
+  const refreshPublicPlatformData = useCallback(async () => {
+    const [contentRes, statusRes] = await Promise.all([
+      vitecareApi.getHealthContent(),
+      vitecareApi.getPlatformStatus(),
+    ]);
+    setState((prev) => ({
+      ...prev,
+      healthContent: contentRes.ok ? contentRes.data.content : prev.healthContent,
+      platformStatus: statusRes.ok ? statusRes.data.settings : prev.platformStatus,
+    }));
+  }, []);
+
+  const refreshSubscriptionState = useCallback(async () => {
+    if (!isAuthenticated) return;
+    const subRes = await vitecareApi.getSubscriptions();
+    if (subRes.ok) {
+      setState((prev) => ({
+        ...prev,
+        subscription: subRes.data.subscription,
+        entitlements: subRes.data.entitlements || null,
+        subscriptionCatalog: subRes.data.catalog || null,
+        paymentTransactions: subRes.data.transactions || [],
+        paystackConfigured: Boolean(subRes.data.providerConfigured),
+        paystackPublicKeyConfigured: Boolean(subRes.data.publicKeyConfigured),
+        paystackMissingEnvVars: subRes.data.missingEnvVars || [],
+        profile: subRes.data.subscription?.planTier
+          ? { ...prev.profile, planTier: subRes.data.subscription.planTier }
+          : prev.profile,
+      }));
+    }
+  }, [isAuthenticated]);
+
+  const hydrateAuthenticatedSession = useCallback(async () => {
+    const sessRes = await vitecareApi.getSession();
+    if (!sessRes.ok || !sessRes.data.authenticated || !sessRes.data.user) {
+      return false;
+    }
+
+    const [
+      healthRes,
+      whRes,
+      convRes,
+      docsRes,
+      timelineRes,
+      famRes,
+      subRes,
+      intRes,
+      contentRes,
+      statusRes,
+    ] = await Promise.all([
+      vitecareApi.getHealthRecords(),
+      vitecareApi.getWomensHealth(),
+      vitecareApi.getConversations(),
+      vitecareApi.getDocuments(),
+      vitecareApi.getHealthTimeline(),
+      vitecareApi.getFamily(),
+      vitecareApi.getSubscriptions(),
+      vitecareApi.getIntegrationStatus(),
+      vitecareApi.getHealthContent(),
+      vitecareApi.getPlatformStatus(),
+    ]);
+
+    const userPayload = sessRes.data.user;
+    const conversations = convRes.ok ? convRes.data.conversations : [];
+
+    setState({
+      profile: serverUserToProfile(userPayload),
+      notifications: userPayload.notifications,
+      privacy: userPayload.privacy,
+      allergies: healthRes.ok ? healthRes.data.allergies : [],
+      medications: healthRes.ok ? healthRes.data.medications : [],
+      history: healthRes.ok ? healthRes.data.history : [],
+      testResults: healthRes.ok ? healthRes.data.testResults : [],
+      womensHealth: whRes.ok ? whRes.data.womensHealth : INITIAL_WOMENS_HEALTH,
+      conversations,
+      documents: docsRes.ok ? docsRes.data.documents : [],
+      timelineEvents: timelineRes.ok ? timelineRes.data.events : [],
+      familyMembers: famRes.ok ? famRes.data.members : [],
+      subscription: subRes.ok ? subRes.data.subscription : null,
+      entitlements: subRes.ok ? subRes.data.entitlements || null : null,
+      subscriptionCatalog: subRes.ok ? subRes.data.catalog || null : null,
+      paymentTransactions: subRes.ok ? subRes.data.transactions || [] : [],
+      paystackConfigured: subRes.ok ? Boolean(subRes.data.providerConfigured) : false,
+      paystackPublicKeyConfigured: subRes.ok ? Boolean(subRes.data.publicKeyConfigured) : false,
+      paystackMissingEnvVars: subRes.ok ? subRes.data.missingEnvVars || [] : [],
+      integrations: intRes.ok ? intRes.data.integrations : [],
+      healthContent: contentRes.ok ? contentRes.data.content : [],
+      platformStatus: statusRes.ok ? statusRes.data.settings : null,
+    });
+
+    if (conversations[0]?.id) {
+      setActiveThreadId(conversations[0].id);
+    } else {
+      setActiveThreadId('');
+    }
+    return true;
+  }, []);
+
+  useEffect(() => {
+    const onPopState = () => {
+      const path = window.location.pathname;
+      setIsAdminRoute(path === '/admin' || path.startsWith('/admin/'));
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    (async () => {
+      const signedIn = await hydrateAuthenticatedSession();
+      if (!active) return;
+      if (!signedIn) {
+        const [intRes, contentRes, statusRes] = await Promise.all([
+          vitecareApi.getIntegrationStatus(),
+          vitecareApi.getHealthContent(),
+          vitecareApi.getPlatformStatus(),
+        ]);
+        if (active) {
+          const paystackInt = intRes.ok
+            ? intRes.data.integrations.find((i) => i.id === 'paystack')
+            : undefined;
+          setState((prev) => ({
+            ...prev,
+            integrations: intRes.ok ? intRes.data.integrations : prev.integrations,
+            paystackConfigured: paystackInt ? paystackInt.configured : prev.paystackConfigured,
+            paystackMissingEnvVars: paystackInt
+              ? paystackInt.missingEnvVars
+              : prev.paystackMissingEnvVars,
+            paystackPublicKeyConfigured: paystackInt
+              ? !paystackInt.missingEnvVars.includes('PAYSTACK_PUBLIC_KEY')
+              : prev.paystackPublicKeyConfigured,
+            healthContent: contentRes.ok ? contentRes.data.content : prev.healthContent,
+            platformStatus: statusRes.ok ? statusRes.data.settings : prev.platformStatus,
+          }));
+        }
+      }
+      if (active) setBooting(false);
+    })();
+    return () => {
+      active = false;
+    };
+  }, [hydrateAuthenticatedSession]);
+
+  useEffect(() => {
+    if (!isAdminRoute) {
+      setAdminBooting(false);
+      return;
+    }
+    let active = true;
+    setAdminBooting(true);
+    vitecareAdminApi.getAuthStatus().then((res) => {
+      if (!active) return;
+      if (res.ok && res.data.authenticated && res.data.admin) {
+        setAdminProfile(res.data.admin);
+      } else {
+        setAdminProfile(null);
+      }
+      setAdminBooting(false);
+    });
+    return () => {
+      active = false;
+    };
+  }, [isAdminRoute]);
+
+  const handleOpenAdmin = () => {
+    if (typeof window !== 'undefined' && window.location.pathname !== '/admin') {
+      window.history.pushState({}, '', '/admin');
+    }
+    setIsAdminRoute(true);
+  };
+
+  const handleExitAdminToApp = () => {
+    if (typeof window !== 'undefined' && window.location.pathname.startsWith('/admin')) {
+      window.history.pushState({}, '', '/');
+    }
+    setIsAdminRoute(false);
+    void refreshPublicPlatformData();
+  };
+
+  const handleSelectTab = (tab: AppTab, prefillSymptom?: string) => {
+    setActiveTab(tab);
+    setSubView('none');
+    setGlobalError('');
+    if (prefillSymptom) {
+      setAssistantPrefill(prefillSymptom);
+    }
+  };
+
+  const handleOpenWomensHealth = () => {
+    setActiveTab('health');
+    setSubView('womens-health');
+  };
+
+  const handleCreateThread = async (categoryLabel: string, title?: string): Promise<string | void> => {
+    if (isAuthenticated) {
+      const res = await vitecareApi.createConversation(categoryLabel, title);
+      if (!res.ok) {
+        const errRes = res as { ok: false; error: string };
+        setGlobalError(errRes.error);
+        return;
+      }
+      setState((prev) => ({
+        ...prev,
+        conversations: [res.data.conversation, ...prev.conversations],
+      }));
+      setActiveThreadId(res.data.conversation.id);
+      return res.data.conversation.id;
+    }
+
+    const id = `thread-${Date.now()}`;
+    const newThread: ConversationThread = {
+      id,
+      title: title || `New ${categoryLabel}`,
+      updatedAt: 'Just now',
+      category: categoryLabel,
+      messages: [],
+    };
+    setState((prev) => ({
+      ...prev,
+      conversations: [newThread, ...prev.conversations],
+    }));
+    setActiveThreadId(id);
+    return id;
+  };
+
+  const handleDeleteThread = async (id: string) => {
+    if (isAuthenticated) {
+      const res = await vitecareApi.deleteConversation(id);
+      if (!res.ok) {
+        const errRes = res as { ok: false; error: string };
+        setGlobalError(errRes.error);
+        return;
+      }
+    }
+    setState((prev) => {
+      const remaining = prev.conversations.filter((c) => c.id !== id);
+      if (activeThreadId === id) {
+        setActiveThreadId(remaining[0]?.id || '');
+      }
+      return {
+        ...prev,
+        conversations: remaining,
+      };
+    });
+  };
+
+  const refreshTimelineIfSignedIn = useCallback(async () => {
+    if (!isAuthenticated) return;
+    const res = await vitecareApi.getHealthTimeline();
+    if (res.ok) {
+      setState((prev) => ({ ...prev, timelineEvents: res.data.events }));
+    }
+  }, [isAuthenticated]);
+
+  const handleSendMessageLive = async (
+    threadId: string,
+    content: string,
+    category: string,
+    attachments: AssistantAttachment[],
+    usePersonalHealthContext?: boolean,
+    clientMessageId?: string
+  ): Promise<{ ok: true } | { ok: false; error: string }> => {
+    const res = await vitecareApi.sendMessage(threadId, {
+      content,
+      category,
+      attachments,
+      usePersonalHealthContext,
+      clientMessageId,
+    });
+    if (!res.ok) {
+      const errRes = res as { ok: false; error: string };
+      return { ok: false, error: errRes.error };
+    }
+    const taggedMessages = res.data.messages.map((msg) =>
+      msg.role === 'assistant' && res.data.usedContextLabels?.length
+        ? { ...msg, usedContextLabels: res.data.usedContextLabels }
+        : msg
+    );
+    setState((prev) => ({
+      ...prev,
+      conversations: prev.conversations.map((thread) =>
+        thread.id === threadId
+          ? {
+              ...thread,
+              title: res.data.title || thread.title,
+              updatedAt: 'Just now',
+              messages: [
+                ...thread.messages,
+                ...taggedMessages.filter(
+                  (nm) => !thread.messages.some((existing) => existing.id === nm.id)
+                ),
+              ],
+            }
+          : thread
+      ),
+    }));
+    void refreshTimelineIfSignedIn().catch(() => {
+      // Non-blocking background refresh
+    });
+    return { ok: true };
+  };
+
+  const handleUploadDocument = async (
+    file: File,
+    documentType: MedicalDocumentItem['documentType']
+  ): Promise<{ ok: true; document: MedicalDocumentItem } | { ok: false; error: string }> => {
+    if (file.size > 5 * 1024 * 1024) {
+      return { ok: false, error: 'Selected file exceeds the 5 MB limit.' };
+    }
+    const base64Data = await readFileAsBase64(file);
+    const res = await vitecareApi.uploadDocument({
+      filename: file.name,
+      mimeType: file.type || 'application/octet-stream',
+      base64Data,
+      documentType,
+    });
+    if (!res.ok) {
+      const errRes = res as { ok: false; error: string };
+      return { ok: false, error: errRes.error };
+    }
+    setState((prev) => {
+      const exists = prev.documents.some((d) => d.id === res.data.document.id);
+      return {
+        ...prev,
+        documents: exists ? prev.documents : [res.data.document, ...prev.documents],
+      };
+    });
+    await refreshTimelineIfSignedIn();
+    return { ok: true, document: res.data.document };
+  };
+
+  const handleRunDocumentOcr = async (id: string) => {
+    const res = await vitecareApi.runDocumentOcr(id);
+    if (!res.ok) {
+      const errRes = res as { ok: false; error: string };
+      setGlobalError(errRes.error);
+      return;
+    }
+    setState((prev) => ({
+      ...prev,
+      documents: prev.documents.map((d) =>
+        d.id === id ? { ...d, extractedInfo: res.data.extractedInfo } : d
+      ),
+    }));
+    await refreshTimelineIfSignedIn();
+  };
+
+  const handleAnalyzeDocument = async (
+    id: string
+  ): Promise<{ ok: true } | { ok: false; error: string }> => {
+    if (!isAuthenticated) {
+      return { ok: false, error: 'Sign in to run AI document explanation.' };
+    }
+    const res = await vitecareApi.analyzeDocument(id);
+    if (!res.ok) {
+      const errRes = res as { ok: false; error: string };
+      return { ok: false, error: errRes.error };
+    }
+    setState((prev) => ({
+      ...prev,
+      documents: prev.documents.map((d) =>
+        d.id === id
+          ? {
+              ...d,
+              extractedInfo: res.data.extractedInfo ?? d.extractedInfo,
+              aiAnalysis: res.data.aiAnalysis,
+            }
+          : d
+      ),
+    }));
+    void refreshTimelineIfSignedIn().catch(() => {
+      // Non-blocking background refresh
+    });
+    return { ok: true };
+  };
+
+  const handleDeleteDocument = async (id: string) => {
+    const res = await vitecareApi.deleteDocument(id);
+    if (!res.ok) {
+      const errRes = res as { ok: false; error: string };
+      setGlobalError(errRes.error);
+      return;
+    }
+    setState((prev) => ({
+      ...prev,
+      documents: prev.documents.filter((d) => d.id !== id),
+    }));
+    await refreshTimelineIfSignedIn();
+  };
+
+  const handleAddAllergy = async (record: AllergyRecord) => {
+    if (isAuthenticated) {
+      const res = await vitecareApi.addAllergy(record);
+      if (!res.ok) {
+        const errRes = res as { ok: false; error: string };
+        setGlobalError(errRes.error);
+        return;
+      }
+      setState((prev) => ({ ...prev, allergies: [res.data.allergy, ...prev.allergies] }));
+      await refreshTimelineIfSignedIn();
+      return;
+    }
+    setState((prev) => ({ ...prev, allergies: [record, ...prev.allergies] }));
+  };
+
+  const handleUpdateAllergy = async (
+    id: string,
+    patch: Partial<Pick<AllergyRecord, 'allergen' | 'reaction' | 'severity' | 'recordedDate'>>
+  ) => {
+    if (isAuthenticated) {
+      const res = await vitecareApi.updateAllergy(id, patch);
+      if (!res.ok) {
+        const errRes = res as { ok: false; error: string };
+        setGlobalError(errRes.error);
+        return;
+      }
+      setState((prev) => ({
+        ...prev,
+        allergies: prev.allergies.map((a) => (a.id === id ? res.data.allergy : a)),
+      }));
+      await refreshTimelineIfSignedIn();
+      return;
+    }
+    setState((prev) => ({
+      ...prev,
+      allergies: prev.allergies.map((a) => (a.id === id ? { ...a, ...patch } : a)),
+    }));
+  };
+
+  const handleRemoveAllergy = async (id: string) => {
+    if (isAuthenticated) {
+      const res = await vitecareApi.deleteAllergy(id);
+      if (!res.ok) {
+        const errRes = res as { ok: false; error: string };
+        setGlobalError(errRes.error);
+        return;
+      }
+    }
+    setState((prev) => ({ ...prev, allergies: prev.allergies.filter((a) => a.id !== id) }));
+    await refreshTimelineIfSignedIn();
+  };
+
+  const handleAddMedication = async (record: MedicationRecord) => {
+    if (isAuthenticated) {
+      const res = await vitecareApi.addMedication(record);
+      if (!res.ok) {
+        const errRes = res as { ok: false; error: string };
+        setGlobalError(errRes.error);
+        return;
+      }
+      setState((prev) => ({
+        ...prev,
+        medications: [res.data.medication, ...prev.medications],
+      }));
+      await refreshTimelineIfSignedIn();
+      return;
+    }
+    setState((prev) => ({ ...prev, medications: [record, ...prev.medications] }));
+  };
+
+  const handleUpdateMedication = async (id: string, patch: Partial<Omit<MedicationRecord, 'id'>>) => {
+    if (isAuthenticated) {
+      const res = await vitecareApi.updateMedication(id, patch);
+      if (!res.ok) {
+        const errRes = res as { ok: false; error: string };
+        setGlobalError(errRes.error);
+        return;
+      }
+      setState((prev) => ({
+        ...prev,
+        medications: prev.medications.map((m) => (m.id === id ? res.data.medication : m)),
+      }));
+      await refreshTimelineIfSignedIn();
+      return;
+    }
+    setState((prev) => ({
+      ...prev,
+      medications: prev.medications.map((m) => (m.id === id ? { ...m, ...patch } : m)),
+    }));
+  };
+
+  const handleToggleMedication = async (id: string) => {
+    if (isAuthenticated) {
+      const res = await vitecareApi.toggleMedication(id);
+      if (!res.ok) {
+        const errRes = res as { ok: false; error: string };
+        setGlobalError(errRes.error);
+        return;
+      }
+      setState((prev) => ({
+        ...prev,
+        medications: prev.medications.map((m) =>
+          m.id === id ? { ...m, active: res.data.active } : m
+        ),
+      }));
+      await refreshTimelineIfSignedIn();
+      return;
+    }
+    setState((prev) => ({
+      ...prev,
+      medications: prev.medications.map((m) => (m.id === id ? { ...m, active: !m.active } : m)),
+    }));
+  };
+
+  const handleRemoveMedication = async (id: string) => {
+    if (isAuthenticated) {
+      const res = await vitecareApi.deleteMedication(id);
+      if (!res.ok) {
+        const errRes = res as { ok: false; error: string };
+        setGlobalError(errRes.error);
+        return;
+      }
+    }
+    setState((prev) => ({
+      ...prev,
+      medications: prev.medications.filter((m) => m.id !== id),
+    }));
+    await refreshTimelineIfSignedIn();
+  };
+
+  const handleAddHistoryRecord = async (record: Omit<MedicalHistoryItem, 'id'>) => {
+    if (isAuthenticated) {
+      const res = await vitecareApi.addMedicalHistory(record);
+      if (!res.ok) {
+        const errRes = res as { ok: false; error: string };
+        setGlobalError(errRes.error);
+        return;
+      }
+      setState((prev) => ({ ...prev, history: [res.data.item, ...prev.history] }));
+      await refreshTimelineIfSignedIn();
+      return;
+    }
+    setState((prev) => ({
+      ...prev,
+      history: [{ id: `hist-${Date.now()}`, ...record }, ...prev.history],
+    }));
+  };
+
+  const handleUpdateHistoryRecord = async (
+    id: string,
+    patch: Partial<Omit<MedicalHistoryItem, 'id'>>
+  ) => {
+    if (isAuthenticated) {
+      const res = await vitecareApi.updateMedicalHistory(id, patch);
+      if (!res.ok) {
+        const errRes = res as { ok: false; error: string };
+        setGlobalError(errRes.error);
+        return;
+      }
+      setState((prev) => ({
+        ...prev,
+        history: prev.history.map((h) => (h.id === id ? res.data.item : h)),
+      }));
+      await refreshTimelineIfSignedIn();
+      return;
+    }
+    setState((prev) => ({
+      ...prev,
+      history: prev.history.map((h) => (h.id === id ? { ...h, ...patch } : h)),
+    }));
+  };
+
+  const handleDeleteHistoryRecord = async (id: string) => {
+    if (isAuthenticated) {
+      const res = await vitecareApi.deleteMedicalHistory(id);
+      if (!res.ok) {
+        const errRes = res as { ok: false; error: string };
+        setGlobalError(errRes.error);
+        return;
+      }
+    }
+    setState((prev) => ({ ...prev, history: prev.history.filter((h) => h.id !== id) }));
+    await refreshTimelineIfSignedIn();
+  };
+
+  const handleAddTestResult = async (record: Omit<TestResultRecord, 'id'>) => {
+    if (isAuthenticated) {
+      const res = await vitecareApi.addTestResult(record);
+      if (!res.ok) {
+        const errRes = res as { ok: false; error: string };
+        setGlobalError(errRes.error);
+        return;
+      }
+      setState((prev) => ({ ...prev, testResults: [res.data.testResult, ...prev.testResults] }));
+      await refreshTimelineIfSignedIn();
+      return;
+    }
+    setState((prev) => ({
+      ...prev,
+      testResults: [{ id: `lab-${Date.now()}`, ...record }, ...prev.testResults],
+    }));
+  };
+
+  const handleUpdateTestResult = async (
+    id: string,
+    patch: Partial<Omit<TestResultRecord, 'id'>>
+  ) => {
+    if (isAuthenticated) {
+      const res = await vitecareApi.updateTestResult(id, patch);
+      if (!res.ok) {
+        const errRes = res as { ok: false; error: string };
+        setGlobalError(errRes.error);
+        return;
+      }
+      setState((prev) => ({
+        ...prev,
+        testResults: prev.testResults.map((t) => (t.id === id ? res.data.testResult : t)),
+      }));
+      await refreshTimelineIfSignedIn();
+      return;
+    }
+    setState((prev) => ({
+      ...prev,
+      testResults: prev.testResults.map((t) => (t.id === id ? { ...t, ...patch } : t)),
+    }));
+  };
+
+  const handleDeleteTestResult = async (id: string) => {
+    if (isAuthenticated) {
+      const res = await vitecareApi.deleteTestResult(id);
+      if (!res.ok) {
+        const errRes = res as { ok: false; error: string };
+        setGlobalError(errRes.error);
+        return;
+      }
+    }
+    setState((prev) => ({
+      ...prev,
+      testResults: prev.testResults.filter((t) => t.id !== id),
+    }));
+    await refreshTimelineIfSignedIn();
+  };
+
+  const handleUpdateWomensHealth = async (next: WomensHealthState) => {
+    setState((prev) => ({ ...prev, womensHealth: next }));
+    if (!isAuthenticated) return;
+
+    await vitecareApi.updateWomensHealth({
+      lastPeriodStartISO: next.lastPeriodStartISO,
+      averageCycleLength: next.averageCycleLength,
+      averagePeriodLength: next.averagePeriodLength,
+      cycleRegularity: next.cycleRegularity,
+      remindersEnabled: next.remindersEnabled,
+      reminderDaysBefore: next.reminderDaysBefore,
+    });
+
+    if (next.logs[0]) {
+      await vitecareApi.saveCycleLog(next.logs[0]);
+    }
+  };
+
+  const handleUpdateProfile = async (next: UserProfile) => {
+    setState((prev) => ({ ...prev, profile: next }));
+    if (!isAuthenticated) return;
+    const res = await vitecareApi.updateMe({
+      name: next.name,
+      age: next.age,
+      bloodType: next.bloodType,
+      heightCm: next.heightCm,
+      weightKg: next.weightKg,
+      emergencyContactName: next.emergencyContactName,
+      emergencyContactPhone: next.emergencyContactPhone,
+      locationState: next.locationState ?? '',
+      locationLga: next.locationLga ?? '',
+      locationCommunity: next.locationCommunity ?? '',
+      consents: next.consents,
+    });
+    if (res.ok) {
+      setState((prev) => ({ ...prev, profile: serverUserToProfile(res.data.user) }));
+    }
+  };
+
+  const handleSaveLocation = async (next: {
+    state: string;
+    lga: string;
+    community: string;
+  }): Promise<{ ok: boolean; error?: string }> => {
+    const cleanState = next.state.trim();
+    const cleanLga = cleanState ? next.lga.trim() : '';
+    const cleanCommunity = cleanState && cleanLga ? next.community.trim() : '';
+    setState((prev) => ({
+      ...prev,
+      profile: {
+        ...prev.profile,
+        locationState: cleanState,
+        locationLga: cleanLga,
+        locationCommunity: cleanCommunity,
+      },
+    }));
+    if (!isAuthenticated) return { ok: true };
+    const res = await vitecareApi.updateMe({
+      locationState: cleanState,
+      locationLga: cleanLga,
+      locationCommunity: cleanCommunity,
+    });
+    if (!res.ok) {
+      const errRes = res as { ok: false; error: string };
+      return { ok: false, error: errRes.error };
+    }
+    setState((prev) => ({ ...prev, profile: serverUserToProfile(res.data.user) }));
+    return { ok: true };
+  };
+
+  const handleUpdateNotifications = async (notifications: NotificationSettings) => {
+    setState((prev) => ({ ...prev, notifications }));
+    if (!isAuthenticated) return;
+    await vitecareApi.updateMe({ notifications });
+  };
+
+  const handleUpdatePrivacy = async (privacy: PrivacySettings) => {
+    setState((prev) => ({ ...prev, privacy }));
+    if (!isAuthenticated) return;
+    await vitecareApi.updateMe({ privacy });
+  };
+
+  const handleLogout = async () => {
+    await vitecareApi.logout();
+    setInMemorySessionToken(null);
+    const [intRes, contentRes, statusRes] = await Promise.all([
+      vitecareApi.getIntegrationStatus(),
+      vitecareApi.getHealthContent(),
+      vitecareApi.getPlatformStatus(),
+    ]);
+    const guest = buildGuestFallbackState(false);
+    if (intRes.ok) {
+      guest.integrations = intRes.data.integrations;
+    }
+    if (contentRes.ok) {
+      guest.healthContent = contentRes.data.content;
+    }
+    if (statusRes.ok) {
+      guest.platformStatus = statusRes.data.settings;
+    }
+    setState(guest);
+    setActiveTab('home');
+    setSubView('none');
+  };
+
+  if (isAdminRoute) {
+    if (adminBooting) {
+      return (
+        <div className="min-h-dvh bg-[#FFF9F6] text-[#2A1F1D] flex items-center justify-center">
+          <p className="text-[16px] font-medium text-[#5C4B47]">Loading Vitecare Admin…</p>
+        </div>
+      );
+    }
+    if (adminProfile) {
+      return (
+        <ErrorBoundary>
+          <AdminDashboardScreen
+            admin={adminProfile}
+            onLoggedOut={() => {
+              setInMemoryAdminToken(null);
+              setAdminProfile(null);
+            }}
+            onExitToApp={handleExitAdminToApp}
+          />
+        </ErrorBoundary>
+      );
+    }
+    return (
+      <ErrorBoundary>
+        <AdminLoginScreen
+          onAuthenticated={(admin) => setAdminProfile(admin)}
+          onExitToApp={handleExitAdminToApp}
+        />
+      </ErrorBoundary>
+    );
+  }
+
+  if (booting) {
+    return (
+      <div className="min-h-dvh bg-[#FFF9F6] text-[#2A1F1D] flex items-center justify-center">
+        <p className="text-[16px] font-medium text-[#5C4B47]">Loading Vitecare…</p>
+      </div>
+    );
+  }
+
+  if (!state.profile.onboarded) {
+    return (
+      <ErrorBoundary>
+        <WelcomeOnboarding
+          profile={state.profile}
+          onCompleteGuest={(updatedProfile) =>
+            setState((prev) => ({ ...prev, profile: updatedProfile }))
+          }
+          onAuthenticated={async () => {
+            await hydrateAuthenticatedSession();
+            setActiveTab('home');
+          }}
+          onOpenAdmin={handleOpenAdmin}
+        />
+      </ErrorBoundary>
+    );
+  }
+
+  return (
+    <ErrorBoundary>
+    <NavigationShell
+      activeTab={activeTab}
+      subView={subView}
+      onSelectTab={(tab) => handleSelectTab(tab)}
+      onOpenAssistant={() => handleSelectTab('assistant')}
+      onOpenAdmin={handleOpenAdmin}
+      userName={state.profile.name}
+    >
+      {globalError && (
+        <div
+          role="alert"
+          className="mb-4 rounded-2xl bg-[#FBE8E8] border border-[#F0C6C6] px-4 py-3 text-[14px] font-medium text-[#8E2416]"
+        >
+          {globalError}
+        </div>
+      )}
+
+      {activeTab === 'home' && (
+        <HomeDashboard
+          profile={state.profile}
+          medications={state.medications}
+          testResults={state.testResults}
+          womensHealth={state.womensHealth}
+          allergyCount={state.allergies.length}
+          healthContent={state.healthContent}
+          platformStatus={state.platformStatus}
+          entitlements={state.entitlements}
+          onNavigateTab={handleSelectTab}
+          onOpenWomensHealth={handleOpenWomensHealth}
+        />
+      )}
+
+      {activeTab === 'assistant' && (
+        <AIAssistantScreen
+          isAuthenticated={isAuthenticated}
+          sharePersonalHealthContext={state.profile.consents.sharePersonalHealthContext ?? true}
+          onTogglePersonalHealthContext={(nextVal) =>
+            handleUpdateProfile({
+              ...state.profile,
+              consents: {
+                ...state.profile.consents,
+                sharePersonalHealthContext: nextVal,
+              },
+            })
+          }
+          conversations={state.conversations}
+          activeThreadId={activeThreadId}
+          prefillPrompt={assistantPrefill}
+          onConsumePrefill={() => setAssistantPrefill(undefined)}
+          onSelectThread={setActiveThreadId}
+          onCreateThread={handleCreateThread}
+          onDeleteThread={handleDeleteThread}
+          onSendMessageLive={handleSendMessageLive}
+          onUploadDocument={handleUploadDocument}
+          onOpenSignIn={() => handleSelectTab('profile')}
+        />
+      )}
+
+      {activeTab === 'health' && subView === 'womens-health' && (
+        <WomensHealthScreen
+          state={state.womensHealth}
+          isPremium={state.profile.planTier !== 'free'}
+          onUpdateState={handleUpdateWomensHealth}
+          onBack={() => setSubView('none')}
+          onOpenPremium={() => handleSelectTab('premium')}
+        />
+      )}
+
+      {activeTab === 'health' && subView === 'none' && (
+        <MyHealthScreen
+          isAuthenticated={isAuthenticated}
+          profile={state.profile}
+          allergies={state.allergies}
+          medications={state.medications}
+          history={state.history}
+          testResults={state.testResults}
+          documents={state.documents}
+          timelineEvents={state.timelineEvents}
+          onUpdateBloodType={(bloodType) =>
+            handleUpdateProfile({ ...state.profile, bloodType })
+          }
+          onAddAllergy={handleAddAllergy}
+          onUpdateAllergy={handleUpdateAllergy}
+          onRemoveAllergy={handleRemoveAllergy}
+          onAddMedication={handleAddMedication}
+          onUpdateMedication={handleUpdateMedication}
+          onToggleMedication={handleToggleMedication}
+          onRemoveMedication={handleRemoveMedication}
+          onAddHistoryRecord={handleAddHistoryRecord}
+          onUpdateHistoryRecord={handleUpdateHistoryRecord}
+          onDeleteHistoryRecord={handleDeleteHistoryRecord}
+          onAddTestResult={handleAddTestResult}
+          onUpdateTestResult={handleUpdateTestResult}
+          onDeleteTestResult={handleDeleteTestResult}
+          onUploadDocument={handleUploadDocument}
+          onRunDocumentOcr={handleRunDocumentOcr}
+          onAnalyzeDocument={handleAnalyzeDocument}
+          onDeleteDocument={handleDeleteDocument}
+          onOpenWomensHealth={handleOpenWomensHealth}
+          onOpenPremium={() => handleSelectTab('premium')}
+        />
+      )}
+
+      {activeTab === 'care' && (
+        <NearbyCareScreen
+          isAuthenticated={isAuthenticated}
+          locationConsentEnabled={state.profile.consents.locationForNearbyCare}
+          savedLocation={{
+            state: state.profile.locationState || '',
+            lga: state.profile.locationLga || '',
+            community: state.profile.locationCommunity || '',
+          }}
+          onSaveLocation={handleSaveLocation}
+        />
+      )}
+
+      {activeTab === 'premium' && (
+        <PremiumScreen
+          isAuthenticated={isAuthenticated}
+          profile={state.profile}
+          subscription={state.subscription}
+          entitlements={state.entitlements}
+          catalog={state.subscriptionCatalog}
+          transactions={state.paymentTransactions}
+          providerConfigured={state.paystackConfigured}
+          publicKeyConfigured={state.paystackPublicKeyConfigured}
+          missingEnvVars={state.paystackMissingEnvVars}
+          onOpenSignIn={() =>
+            setState((prev) => ({
+              ...prev,
+              profile: { ...prev.profile, onboarded: false },
+            }))
+          }
+          onRefreshSubscription={refreshSubscriptionState}
+          onVerifySubscription={async (paymentReference, planTier) => {
+            const res = await vitecareApi.verifySubscription(paymentReference, planTier);
+            if (!res.ok) {
+              const errRes = res as { ok: false; error: string };
+              return { ok: false, error: errRes.error };
+            }
+            await hydrateAuthenticatedSession();
+            return { ok: true };
+          }}
+        />
+      )}
+
+      {activeTab === 'profile' && (
+        <ProfileSettingsScreen
+          isAuthenticated={isAuthenticated}
+          profile={state.profile}
+          notifications={state.notifications}
+          privacy={state.privacy}
+          familyMembers={state.familyMembers}
+          integrations={state.integrations}
+          subscription={state.subscription}
+          onUpdateProfile={handleUpdateProfile}
+          onUpdateNotifications={handleUpdateNotifications}
+          onUpdatePrivacy={handleUpdatePrivacy}
+          onAddFamilyMember={async (payload) => {
+            const res = await vitecareApi.addFamilyMember(payload);
+            if (!res.ok) {
+              const errRes = res as { ok: false; error: string };
+              return { ok: false, error: errRes.error };
+            }
+            setState((prev) => ({
+              ...prev,
+              familyMembers: [...prev.familyMembers, res.data.member],
+            }));
+            return { ok: true };
+          }}
+          onRemoveFamilyMember={async (memberId) => {
+            const res = await vitecareApi.removeFamilyMember(memberId);
+            if (res.ok) {
+              setState((prev) => ({
+                ...prev,
+                familyMembers: prev.familyMembers.filter((m) => m.id !== memberId),
+              }));
+            }
+          }}
+          onVerifySubscription={async (paymentReference) => {
+            const res = await vitecareApi.verifySubscription(paymentReference);
+            if (!res.ok) {
+              const errRes = res as { ok: false; error: string };
+              return { ok: false, error: errRes.error };
+            }
+            await hydrateAuthenticatedSession();
+            return { ok: true };
+          }}
+          onRefreshSession={async () => {
+            await hydrateAuthenticatedSession();
+          }}
+          onLogout={handleLogout}
+          onReplayWelcome={() =>
+            setState((prev) => ({
+              ...prev,
+              profile: { ...prev.profile, onboarded: false },
+            }))
+          }
+          onOpenPremium={() => handleSelectTab('premium')}
+          onOpenAdmin={handleOpenAdmin}
+        />
+      )}
+    </NavigationShell>
+    </ErrorBoundary>
+  );
+}

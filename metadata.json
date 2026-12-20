@@ -1,0 +1,6 @@
+{
+  "name": "Vitecare 2.0",
+  "description": "Personal healthcare companion with AI symptom guidance, personal health records, women's health cycle tracking, and nearby care discovery.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
