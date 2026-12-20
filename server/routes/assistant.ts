@@ -10,6 +10,7 @@ import {
   type MultimodalAttachmentPart,
 } from '../services/aiService.ts';
 import { retrieveMedicalEvidence } from '../services/medicalApis.ts';
+import { discoverNearbyCareFacilities } from '../services/careDiscoveryService.ts';
 import {
   classifyUserIntent,
   extractMedicationQuery,

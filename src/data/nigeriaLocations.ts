@@ -1282,10 +1282,21 @@ export function getCommunitiesForLga(stateName: string, lgaName: string): readon
   return KNOWN_COMMUNITIES_BY_STATE_LGA[`${st.name}::${exactLga}`] ?? [];
 }
 
+export const KNOWN_COMMUNITY_COORDS: Record<string, { lat: number; lng: number }> = {
+  'Delta::Okpe::Orerokpe': { lat: 5.6375, lng: 5.8895 },
+  'Delta::Okpe::Osubi': { lat: 5.5724, lng: 5.8115 },
+  'Delta::Okpe::Adeje': { lat: 5.7012, lng: 5.7925 },
+  'Lagos::Ikeja::Alausa': { lat: 6.618, lng: 3.357 },
+  'Lagos::Eti-Osa::Victoria Island': { lat: 6.4281, lng: 3.4219 },
+  'Lagos::Eti-Osa::Lekki Phase 1': { lat: 6.4474, lng: 3.4723 },
+  'Federal Capital Territory::Abuja Municipal::Central Business District': { lat: 9.0389, lng: 7.4634 },
+};
+
 export function getNigeriaLocationViewport(
   stateName: string,
-  lgaName?: string
-): { lat: number; lng: number; zoom: number; precision: 'lga' | 'state' | 'country' } {
+  lgaName?: string,
+  communityName?: string
+): { lat: number; lng: number; zoom: number; precision: 'community' | 'lga' | 'state' | 'country' } {
   if (!stateName || stateName === 'All States') {
     return { lat: NIGERIA_CENTER.lat, lng: NIGERIA_CENTER.lng, zoom: NIGERIA_CENTER.zoom, precision: 'country' };
   }
@@ -1294,6 +1305,13 @@ export function getNigeriaLocationViewport(
     return { lat: NIGERIA_CENTER.lat, lng: NIGERIA_CENTER.lng, zoom: NIGERIA_CENTER.zoom, precision: 'country' };
   }
   if (lgaName && lgaName !== 'All LGAs') {
+    if (communityName && communityName.trim()) {
+      const commKey = `${st.name}::${lgaName.trim()}::${communityName.trim()}`;
+      const exactComm = KNOWN_COMMUNITY_COORDS[commKey];
+      if (exactComm) {
+        return { lat: exactComm.lat, lng: exactComm.lng, zoom: 14, precision: 'community' };
+      }
+    }
     const key = `${st.name}::${lgaName}`;
     const exact = KNOWN_LGA_COORDS[key];
     if (exact) {

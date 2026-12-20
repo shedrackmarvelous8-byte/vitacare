@@ -77,9 +77,20 @@ export function createCareRouter(store: VitecareStore): Router {
     }
 
     const [discovery, whoResult] = await Promise.all([
-      discoverNearbyCareFacilities({ state, lga, category, lat: latNum, lng: lngNum, searchQuery }),
+      discoverNearbyCareFacilities(
+        { state, lga, community, category, lat: latNum, lng: lngNum, searchQuery },
+        store
+      ),
       fetchWhoIndicators('health'),
     ]);
+
+    const locationLabel = [community, lga && lga !== 'All LGAs' ? lga : '', state && state !== 'All States' ? state : '']
+      .filter(Boolean)
+      .join(', ');
+
+    const summaryText = locationLabel
+      ? `Showing ${discovery.counts.verifiedPartners} verified Vitecare ${discovery.counts.verifiedPartners === 1 ? 'partner' : 'partners'} and ${discovery.counts.externalListings} real external listings in and around ${locationLabel}.`
+      : 'Showing verified Vitecare partner facilities and real external healthcare listings across Nigeria.';
 
     res.json({
       ok: true,
@@ -87,11 +98,10 @@ export function createCareRouter(store: VitecareStore): Router {
       locationConsentVerified: userConsentVerified,
       source: discovery.source,
       facilities: discovery.facilities,
+      counts: discovery.counts,
       message: hasCoords
-        ? 'Location consent verified. Showing nearby care facilities and live WHO public health guidance.'
-        : state && state !== 'All States'
-          ? `Showing verified care facilities and OpenStreetMap locations in ${[community, lga && lga !== 'All LGAs' ? lga : '', state].filter(Boolean).join(', ')}.`
-          : 'Showing verified Vitecare care directory and OpenStreetMap locations across Nigeria.',
+        ? `Location consent verified. ${summaryText}`
+        : summaryText,
       whoIndicators: whoResult.ok ? whoResult.indicators.slice(0, 4) : [],
     });
   }));

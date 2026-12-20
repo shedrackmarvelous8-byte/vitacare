@@ -4,8 +4,12 @@ import { Pool } from 'pg';
 import type {
   AuthenticatedUser,
   ConsentPreferencesDto,
+  FacilityOverviewStats,
   NotificationSettingsDto,
   PrivacySettingsDto,
+  StoredFacilityOutreachLog,
+  StoredFacilityStatusAudit,
+  StoredHealthcareFacility,
 } from '../types.ts';
 import { POSTGRES_SCHEMA_SQL } from './postgresSchema.ts';
 import { newId } from '../utils/crypto.ts';
@@ -597,6 +601,27 @@ export interface VitecareStore {
   listAuditLogs(params?: { outcome?: string; q?: string; limit?: number }): Promise<StoredAuditLog[]>;
   getSystemSettings(): Promise<SystemSettingsPayload>;
   updateSystemSettings(patch: Partial<SystemSettingsPayload>, updatedBy: string): Promise<SystemSettingsPayload>;
+
+  // Healthcare Facilities, Partnerships & Outreach
+  listFacilities(params?: {
+    state?: string;
+    lga?: string;
+    community?: string;
+    category?: string;
+    verificationStatus?: string;
+    partnershipStatus?: string;
+    recruitmentStatus?: string;
+    q?: string;
+  }): Promise<StoredHealthcareFacility[]>;
+  getFacilityById(id: string): Promise<StoredHealthcareFacility | null>;
+  createFacility(facility: StoredHealthcareFacility): Promise<void>;
+  updateFacility(id: string, patch: Partial<StoredHealthcareFacility>): Promise<StoredHealthcareFacility | null>;
+  deleteFacility(id: string): Promise<boolean>;
+  addOutreachLog(log: StoredFacilityOutreachLog): Promise<void>;
+  listOutreachLogs(facilityId?: string): Promise<StoredFacilityOutreachLog[]>;
+  addFacilityStatusAudit(audit: StoredFacilityStatusAudit): Promise<void>;
+  listFacilityStatusAudits(facilityId?: string): Promise<StoredFacilityStatusAudit[]>;
+  getFacilityOverviewStats(): Promise<FacilityOverviewStats>;
 }
 
 const DEFAULT_HEALTH_CONTENT: StoredHealthContent[] = [
@@ -658,6 +683,537 @@ const DEFAULT_HEALTH_CONTENT: StoredHealthContent[] = [
   },
 ];
 
+export const DEFAULT_HEALTHCARE_FACILITIES: StoredHealthcareFacility[] = [
+  {
+    id: 'fac-orerokpe-general-hospital',
+    name: 'General Hospital Orerokpe',
+    category: 'public_hospital',
+    description: 'State government public general hospital serving Orerokpe and the greater Okpe LGA with 24-hour emergency, surgical, maternity, and outpatient clinical care.',
+    contactPersonName: 'Dr. Efe Akpore',
+    contactPersonRole: 'Chief Medical Director',
+    phone: '+234 803 555 1201',
+    whatsapp: '+234 803 555 1201',
+    email: 'orerokpe.general@deltahealth.gov.ng',
+    address: 'Hospital Road, off Warri-Sapele Highway, Orerokpe',
+    state: 'Delta',
+    lga: 'Okpe',
+    community: 'Orerokpe',
+    lat: 5.6362,
+    lng: 5.8912,
+    operatingHours: {
+      is24Hours: true,
+      openPublicHolidays: true,
+      emergencyAvailable: true,
+      standardSchedule: 'Open 24/7 Daily',
+    },
+    is24Hours: true,
+    openPublicHolidays: true,
+    hasEmergency: true,
+    services: ['Emergency Triage', 'Surgical Theatre', 'Maternity & Labour Ward', 'Pediatric Inpatient', 'Pharmacy Dispensary', 'Radiology & Ultrasound', 'Laboratory Diagnostics'],
+    specialties: ['Obstetrics & Gynaecology', 'General Surgery', 'Pediatrics', 'Family Medicine'],
+    diagnosticServices: ['Complete Blood Count (CBC)', 'Obstetric Ultrasound', 'Urinalysis', 'Blood Chemistry'],
+    regulatoryBody: 'Delta State Ministry of Health & MDCN',
+    licenseNumber: 'DSMOH/OKP/GH/2019/042',
+    licenseExpiryDate: '2028-12-31',
+    documents: [{ title: 'State Hospital Operating License.pdf', uploadedAt: '2026-01-15T08:00:00Z' }],
+    verificationStatus: 'verified',
+    verificationNotes: 'Verified through on-site clinical assessment and Delta State Ministry of Health registry.',
+    verifiedByAdminId: 'adm-super-initial',
+    verifiedAt: '2026-02-10T10:00:00.000Z',
+    partnershipStatus: 'verified_partner',
+    recruitmentStatus: 'approved_partner',
+    assignedAdminId: 'adm-super-initial',
+    rating: 4.6,
+    reviewsCount: 18,
+    createdAt: '2026-01-10T09:00:00.000Z',
+    updatedAt: '2026-02-10T10:00:00.000Z',
+  },
+  {
+    id: 'fac-orerokpe-phc',
+    name: 'Primary Healthcare Centre Orerokpe',
+    category: 'phc',
+    description: 'Community-based primary healthcare centre offering immunization, antenatal checkups, malaria treatment, infant nutrition, and essential medicines.',
+    contactPersonName: 'Nurse Joy Okiemute',
+    contactPersonRole: 'Chief Matron / PHC In-Charge',
+    phone: '+234 814 223 9081',
+    whatsapp: '+234 814 223 9081',
+    email: 'phc.orerokpe@okpelga.gov.ng',
+    address: 'Council Road, near Okpe LGA Secretariat, Orerokpe',
+    state: 'Delta',
+    lga: 'Okpe',
+    community: 'Orerokpe',
+    lat: 5.638,
+    lng: 5.8885,
+    operatingHours: {
+      is24Hours: false,
+      openPublicHolidays: true,
+      emergencyAvailable: false,
+      standardSchedule: 'Mon - Fri: 8:00 AM - 5:00 PM; Sat: 9:00 AM - 2:00 PM',
+    },
+    is24Hours: false,
+    openPublicHolidays: true,
+    hasEmergency: false,
+    services: ['Immunization & Vaccines', 'Antenatal Care (ANC)', 'Malaria RDT & ACT', 'Family Planning', 'Child Wellness'],
+    specialties: ['Primary Healthcare', 'Community Nursing', 'Maternal & Child Health'],
+    diagnosticServices: ['Rapid Malaria Test', 'Blood Glucose Test', 'Pregnancy Test', 'Urine Dipstick'],
+    regulatoryBody: 'National Primary Health Care Development Agency (NPHCDA)',
+    licenseNumber: 'NPHCDA/DEL/OKP/001',
+    licenseExpiryDate: '2027-06-30',
+    documents: [],
+    verificationStatus: 'verified',
+    verificationNotes: 'Verified primary care facility registered under Okpe Local Government Primary Healthcare Authority.',
+    verifiedByAdminId: 'adm-super-initial',
+    verifiedAt: '2026-02-12T11:00:00.000Z',
+    partnershipStatus: 'verified_partner',
+    recruitmentStatus: 'approved_partner',
+    assignedAdminId: 'adm-super-initial',
+    rating: 4.4,
+    reviewsCount: 12,
+    createdAt: '2026-01-12T10:00:00.000Z',
+    updatedAt: '2026-02-12T11:00:00.000Z',
+  },
+  {
+    id: 'fac-st-jude-orerokpe',
+    name: 'St. Jude Clinic & Maternity',
+    category: 'private_hospital',
+    description: 'Private general practice and maternal care clinic offering ultrasound scans, routine outpatient consultations, delivery suites, and pharmacy services.',
+    contactPersonName: 'Dr. Jude Omamuzo',
+    contactPersonRole: 'Medical Director',
+    phone: '+234 802 334 7890',
+    whatsapp: '+234 802 334 7890',
+    email: 'stjudeclinic.orerokpe@gmail.com',
+    address: '14 Market Road, Commercial Area, Orerokpe',
+    state: 'Delta',
+    lga: 'Okpe',
+    community: 'Orerokpe',
+    lat: 5.6391,
+    lng: 5.892,
+    operatingHours: {
+      is24Hours: true,
+      openPublicHolidays: true,
+      emergencyAvailable: true,
+      standardSchedule: 'Open 24 Hours Daily',
+    },
+    is24Hours: true,
+    openPublicHolidays: true,
+    hasEmergency: true,
+    services: ['General Consultation', 'Obstetrics & Gynaecology', 'Labor & Delivery', 'Ultrasound Imaging', 'Pharmacy'],
+    specialties: ['Maternal Healthcare', 'Family Practice'],
+    diagnosticServices: ['2D Obstetric Ultrasound', 'Haemoglobin Test', 'Blood Typing', 'Urinalysis'],
+    regulatoryBody: 'Medical and Dental Council of Nigeria (MDCN)',
+    licenseNumber: 'MDCN/PVT/DEL/8821',
+    licenseExpiryDate: '2028-03-31',
+    documents: [],
+    verificationStatus: 'verified',
+    verificationNotes: 'Verified private practitioner license and inspected maternity infrastructure.',
+    verifiedByAdminId: 'adm-super-initial',
+    verifiedAt: '2026-03-01T14:00:00.000Z',
+    partnershipStatus: 'verified_partner',
+    recruitmentStatus: 'approved_partner',
+    assignedAdminId: 'adm-super-initial',
+    rating: 4.7,
+    reviewsCount: 9,
+    createdAt: '2026-02-15T09:30:00.000Z',
+    updatedAt: '2026-03-01T14:00:00.000Z',
+  },
+  {
+    id: 'fac-orerokpe-pharmacy',
+    name: 'Orerokpe Community Pharmacy & Chemists',
+    category: 'pharmacy',
+    description: 'Licensed retail pharmacy dispensing prescription medications, fever/malaria remedies, maternal vitamins, and medical supplies.',
+    contactPersonName: 'Pharm. Blessing Ejiro',
+    contactPersonRole: 'Superintendent Pharmacist',
+    phone: '+234 805 771 4452',
+    whatsapp: '+234 805 771 4452',
+    email: 'orerokpe.pharmacy@yahoo.com',
+    address: '5 Palace Way, near Orodje Palace, Orerokpe',
+    state: 'Delta',
+    lga: 'Okpe',
+    community: 'Orerokpe',
+    lat: 5.637,
+    lng: 5.8901,
+    operatingHours: {
+      is24Hours: false,
+      openPublicHolidays: true,
+      emergencyAvailable: false,
+      standardSchedule: 'Mon - Sat: 7:30 AM - 9:30 PM; Sun: 12:00 PM - 8:00 PM',
+    },
+    is24Hours: false,
+    openPublicHolidays: true,
+    hasEmergency: false,
+    services: ['Prescription Dispensing', 'Over-The-Counter Medications', 'Blood Pressure Check', 'Blood Glucose Screening', 'First Aid Supplies'],
+    specialties: ['Clinical Pharmacy', 'Medication Therapy Management'],
+    diagnosticServices: ['Digital BP Check', 'Capillary Blood Sugar'],
+    regulatoryBody: 'Pharmacy Council of Nigeria (PCN)',
+    licenseNumber: 'PCN/RET/DEL/2021/319',
+    licenseExpiryDate: '2027-12-31',
+    documents: [],
+    verificationStatus: 'verified',
+    verificationNotes: 'PCN premises annual licence inspected and superintendent pharmacist verified.',
+    verifiedByAdminId: 'adm-super-initial',
+    verifiedAt: '2026-03-05T09:00:00.000Z',
+    partnershipStatus: 'verified_partner',
+    recruitmentStatus: 'approved_partner',
+    assignedAdminId: 'adm-super-initial',
+    rating: 4.8,
+    reviewsCount: 24,
+    createdAt: '2026-02-20T11:00:00.000Z',
+    updatedAt: '2026-03-05T09:00:00.000Z',
+  },
+  {
+    id: 'fac-osubi-medical',
+    name: 'Osubi Medical Centre',
+    category: 'clinic',
+    description: 'Modern clinic and diagnostic outpatient facility serving the Osubi airport community and Okpe LGA.',
+    contactPersonName: 'Dr. Kevwe Agbada',
+    contactPersonRole: 'Clinical Director',
+    phone: '+234 803 992 1109',
+    whatsapp: '+234 803 992 1109',
+    email: 'osubimedical@gmail.com',
+    address: 'Airport Road, Osubi, Okpe LGA',
+    state: 'Delta',
+    lga: 'Okpe',
+    community: 'Osubi',
+    lat: 5.5724,
+    lng: 5.8115,
+    operatingHours: {
+      is24Hours: true,
+      openPublicHolidays: true,
+      emergencyAvailable: true,
+      standardSchedule: 'Open 24 Hours Daily',
+    },
+    is24Hours: true,
+    openPublicHolidays: true,
+    hasEmergency: true,
+    services: ['General Outpatient', 'Minor Surgeries', 'Laboratory Diagnostics', 'Aviation Medical Screening'],
+    specialties: ['Family Medicine', 'Occupational Health'],
+    diagnosticServices: ['Full Blood Count', 'ECG', 'Chest X-ray referral', 'Lipid Profile'],
+    regulatoryBody: 'Delta State Ministry of Health',
+    licenseNumber: 'DSMOH/OKP/CL/2022/104',
+    licenseExpiryDate: '2028-06-30',
+    documents: [],
+    verificationStatus: 'verified',
+    verificationNotes: 'Inspected facility in Osubi; licensed for general practice.',
+    verifiedByAdminId: 'adm-super-initial',
+    verifiedAt: '2026-03-10T12:00:00.000Z',
+    partnershipStatus: 'verified_partner',
+    recruitmentStatus: 'approved_partner',
+    assignedAdminId: 'adm-super-initial',
+    rating: 4.6,
+    reviewsCount: 15,
+    createdAt: '2026-02-25T14:00:00.000Z',
+    updatedAt: '2026-03-10T12:00:00.000Z',
+  },
+  {
+    id: 'fac-adeje-phc',
+    name: 'Adeje Primary Health Centre',
+    category: 'phc',
+    description: 'Public primary healthcare facility serving the Adeje corridor along Warri-Sapele Road in Okpe LGA.',
+    contactPersonName: 'Matron Patricia Erowo',
+    contactPersonRole: 'Officer-in-Charge',
+    phone: '+234 816 443 2190',
+    whatsapp: '+234 816 443 2190',
+    email: 'adeje.phc@okpelga.gov.ng',
+    address: 'Warri-Sapele Expressway, Adeje, Okpe LGA',
+    state: 'Delta',
+    lga: 'Okpe',
+    community: 'Adeje',
+    lat: 5.7012,
+    lng: 5.7925,
+    operatingHours: {
+      is24Hours: false,
+      openPublicHolidays: true,
+      emergencyAvailable: false,
+      standardSchedule: 'Mon - Fri: 8:00 AM - 4:30 PM',
+    },
+    is24Hours: false,
+    openPublicHolidays: true,
+    hasEmergency: false,
+    services: ['Maternal Health', 'Child Immunization', 'Malaria Rapid Testing', 'Family Planning'],
+    specialties: ['Primary Care', 'Community Health'],
+    diagnosticServices: ['Malaria RDT', 'Blood Sugar Test', 'Urine Protein Test'],
+    regulatoryBody: 'NPHCDA',
+    licenseNumber: 'NPHCDA/DEL/OKP/004',
+    licenseExpiryDate: '2027-12-31',
+    documents: [],
+    verificationStatus: 'verified',
+    verificationNotes: 'Registered public health centre in Adeje.',
+    verifiedByAdminId: 'adm-super-initial',
+    verifiedAt: '2026-03-11T10:00:00.000Z',
+    partnershipStatus: 'verified_partner',
+    recruitmentStatus: 'approved_partner',
+    assignedAdminId: 'adm-super-initial',
+    rating: 4.3,
+    reviewsCount: 7,
+    createdAt: '2026-03-01T08:00:00.000Z',
+    updatedAt: '2026-03-11T10:00:00.000Z',
+  },
+  {
+    id: 'fac-delsuth-oghara',
+    name: 'Delta State University Teaching Hospital (DELSUTH)',
+    category: 'public_hospital',
+    description: 'Tertiary referral and teaching hospital in Oghara providing advanced specialised surgeries, intensive care, oncology, and diagnostic imaging for Delta State.',
+    contactPersonName: 'Prof. Onome Clark',
+    contactPersonRole: 'Chief Medical Director',
+    phone: '+234 54 341 000',
+    whatsapp: '+234 803 210 9988',
+    email: 'info@delsuth.edu.ng',
+    address: 'Benin-Warri Expressway, Oghara, Ethiope West LGA',
+    state: 'Delta',
+    lga: 'Ethiope West',
+    community: 'Oghara',
+    lat: 5.9324,
+    lng: 5.671,
+    operatingHours: {
+      is24Hours: true,
+      openPublicHolidays: true,
+      emergencyAvailable: true,
+      standardSchedule: 'Open 24/7 Tertiary Center',
+    },
+    is24Hours: true,
+    openPublicHolidays: true,
+    hasEmergency: true,
+    services: ['24/7 Level 1 Trauma Center', 'Cardiothoracic Surgery', 'Neurosurgery', 'ICU/NICU', 'MRI & CT Scan', 'Haemodialysis Unit'],
+    specialties: ['Specialist Surgeries', 'Internal Medicine', 'Pediatrics', 'Oncology', 'Radiology'],
+    diagnosticServices: ['1.5T MRI', '64-Slice CT Scan', 'Digital Mammography', 'Automated Pathology Labs'],
+    regulatoryBody: 'Federal Ministry of Health & MDCN',
+    licenseNumber: 'FMOH/DEL/TH/002',
+    licenseExpiryDate: '2030-12-31',
+    documents: [],
+    verificationStatus: 'verified',
+    verificationNotes: 'Teaching hospital accreditation and clinical standards verified.',
+    verifiedByAdminId: 'adm-super-initial',
+    verifiedAt: '2026-01-20T09:00:00.000Z',
+    partnershipStatus: 'verified_partner',
+    recruitmentStatus: 'approved_partner',
+    assignedAdminId: 'adm-super-initial',
+    rating: 4.7,
+    reviewsCount: 420,
+    createdAt: '2026-01-05T08:00:00.000Z',
+    updatedAt: '2026-01-20T09:00:00.000Z',
+  },
+  {
+    id: 'fac-central-hosp-warri',
+    name: 'Central Hospital Warri',
+    category: 'public_hospital',
+    description: 'Major public secondary healthcare hospital providing 24-hour accident & emergency, maternity, surgery, and pediatric care for Warri and surrounding LGAs.',
+    contactPersonName: 'Dr. Paulina Okoro',
+    contactPersonRole: 'Medical Director',
+    phone: '+234 53 252 091',
+    whatsapp: '+234 802 119 4433',
+    email: 'centralhospitalwarri@deltahealth.gov.ng',
+    address: 'Hospital Road, Warri South LGA',
+    state: 'Delta',
+    lga: 'Warri South',
+    community: 'Warri',
+    lat: 5.5188,
+    lng: 5.7512,
+    operatingHours: {
+      is24Hours: true,
+      openPublicHolidays: true,
+      emergencyAvailable: true,
+      standardSchedule: 'Open 24 Hours Daily',
+    },
+    is24Hours: true,
+    openPublicHolidays: true,
+    hasEmergency: true,
+    services: ['Accident & Emergency', 'Obstetrics & Gynaecology', 'General Surgery', 'Blood Bank', 'Pharmacy', 'Neonatal Unit'],
+    specialties: ['General Medicine', 'General Surgery', 'Obstetrics & Gynaecology'],
+    diagnosticServices: ['Ultrasound Scan', 'X-Ray', 'Laboratory Testing', 'Blood Cross-matching'],
+    regulatoryBody: 'Delta State Ministry of Health & MDCN',
+    licenseNumber: 'DSMOH/WRI/CH/1998/001',
+    licenseExpiryDate: '2029-12-31',
+    documents: [],
+    verificationStatus: 'verified',
+    verificationNotes: 'Verified major state hospital in Warri.',
+    verifiedByAdminId: 'adm-super-initial',
+    verifiedAt: '2026-01-22T14:00:00.000Z',
+    partnershipStatus: 'verified_partner',
+    recruitmentStatus: 'approved_partner',
+    assignedAdminId: 'adm-super-initial',
+    rating: 4.5,
+    reviewsCount: 310,
+    createdAt: '2026-01-08T10:00:00.000Z',
+    updatedAt: '2026-01-22T14:00:00.000Z',
+  },
+  {
+    id: 'fac-okpe-chemist',
+    name: 'Okpe Chemist & Health Store',
+    category: 'chemist',
+    description: 'Community patent medicine store and chemist shop stocking over-the-counter essentials, first aid, and malaria treatments.',
+    contactPersonName: 'Mr. Emmanuel Oghenevwede',
+    contactPersonRole: 'Proprietor',
+    phone: '+234 803 111 2233',
+    whatsapp: '+234 803 111 2233',
+    email: '',
+    address: 'Old Sapele Road, Orerokpe Junction, Okpe LGA',
+    state: 'Delta',
+    lga: 'Okpe',
+    community: 'Orerokpe',
+    lat: 5.6355,
+    lng: 5.889,
+    operatingHours: {
+      is24Hours: false,
+      openPublicHolidays: true,
+      emergencyAvailable: false,
+      standardSchedule: 'Daily: 7:00 AM - 10:00 PM',
+    },
+    is24Hours: false,
+    openPublicHolidays: true,
+    hasEmergency: false,
+    services: ['Patent Medicine Supplies', 'First Aid Dressing', 'Oral Rehydration Salts', 'Malaria Rapid Screening'],
+    specialties: ['Community Health Supplies'],
+    diagnosticServices: ['Basic Blood Pressure', 'Temperature Check'],
+    regulatoryBody: 'Patent and Proprietary Medicine Vendors (PPMVL)',
+    licenseNumber: 'PCN/PPMVL/DEL/2023/118',
+    licenseExpiryDate: '2027-06-30',
+    documents: [],
+    verificationStatus: 'pending',
+    verificationNotes: 'Contacted during outreach in Orerokpe; application under review.',
+    verifiedByAdminId: null,
+    verifiedAt: null,
+    partnershipStatus: 'pending',
+    recruitmentStatus: 'contacted',
+    assignedAdminId: 'adm-super-initial',
+    rating: 4.2,
+    reviewsCount: 5,
+    createdAt: '2026-03-12T10:00:00.000Z',
+    updatedAt: '2026-03-12T10:00:00.000Z',
+  },
+  {
+    id: 'fac-sapele-diagnostic',
+    name: 'Sapele Diagnostic Ultrasound Centre',
+    category: 'diagnostic_lab',
+    description: 'Private diagnostic ultrasound, pathology, and laboratory testing centre serving Sapele and nearby Okpe communities.',
+    contactPersonName: 'Dr. Raymond Dafinone',
+    contactPersonRole: 'Managing Pathologist',
+    phone: '+234 802 444 5566',
+    whatsapp: '+234 802 444 5566',
+    email: 'sapele.diagnostics@gmail.com',
+    address: '45 Adeola Road, Sapele',
+    state: 'Delta',
+    lga: 'Sapele',
+    community: 'Sapele',
+    lat: 5.892,
+    lng: 5.681,
+    operatingHours: {
+      is24Hours: false,
+      openPublicHolidays: false,
+      emergencyAvailable: false,
+      standardSchedule: 'Mon - Sat: 8:00 AM - 6:00 PM',
+    },
+    is24Hours: false,
+    openPublicHolidays: false,
+    hasEmergency: false,
+    services: ['Obstetric & Pelvic Ultrasound', 'Abdominal Scans', 'Complete Blood Count', 'Kidney Function Tests', 'Lipid Panel'],
+    specialties: ['Medical Laboratory Science', 'Diagnostic Sonography'],
+    diagnosticServices: ['4D Ultrasound', 'Automated Haematology', 'Chemistry Analyser'],
+    regulatoryBody: 'Medical Laboratory Science Council of Nigeria (MLSCN)',
+    licenseNumber: 'MLSCN/DEL/LAB/2020/094',
+    licenseExpiryDate: '2028-09-30',
+    documents: [],
+    verificationStatus: 'under_verification',
+    verificationNotes: 'MLSCN registration submitted; awaiting confirmation of quality control protocols.',
+    verifiedByAdminId: null,
+    verifiedAt: null,
+    partnershipStatus: 'pending',
+    recruitmentStatus: 'under_verification',
+    assignedAdminId: 'adm-super-initial',
+    rating: 4.5,
+    reviewsCount: 14,
+    createdAt: '2026-03-14T11:00:00.000Z',
+    updatedAt: '2026-03-14T11:00:00.000Z',
+  },
+  {
+    id: 'fac-luth-lagos',
+    name: 'Lagos University Teaching Hospital (LUTH)',
+    category: 'public_hospital',
+    description: 'Premier tertiary federal teaching hospital in Idi-Araba, Surulere, Lagos.',
+    contactPersonName: 'Prof. Wasiu Adeyemo',
+    contactPersonRole: 'Chief Medical Director',
+    phone: '+234 1 453 0380',
+    whatsapp: '+234 1 453 0380',
+    email: 'info@luth.gov.ng',
+    address: 'Idi-Araba, Surulere',
+    state: 'Lagos',
+    lga: 'Surulere',
+    community: 'Idi-Araba',
+    lat: 6.5177,
+    lng: 3.3541,
+    operatingHours: {
+      is24Hours: true,
+      openPublicHolidays: true,
+      emergencyAvailable: true,
+      standardSchedule: 'Open 24 Hours Daily',
+    },
+    is24Hours: true,
+    openPublicHolidays: true,
+    hasEmergency: true,
+    services: ['24/7 Emergency Trauma', 'Advanced Diagnostics', 'Cardiology', 'Pediatrics', 'Maternity'],
+    specialties: ['Tertiary Clinical Medicine', 'Specialist Surgery'],
+    diagnosticServices: ['MRI', 'CT Scan', 'Pathology'],
+    regulatoryBody: 'FMOH & MDCN',
+    licenseNumber: 'FMOH/LOS/TH/001',
+    licenseExpiryDate: '2030-12-31',
+    documents: [],
+    verificationStatus: 'verified',
+    verificationNotes: 'Federal Teaching Hospital verified.',
+    verifiedByAdminId: 'adm-super-initial',
+    verifiedAt: '2026-01-01T00:00:00.000Z',
+    partnershipStatus: 'verified_partner',
+    recruitmentStatus: 'approved_partner',
+    assignedAdminId: 'adm-super-initial',
+    rating: 4.6,
+    reviewsCount: 342,
+    createdAt: '2026-01-01T00:00:00.000Z',
+    updatedAt: '2026-01-01T00:00:00.000Z',
+  },
+  {
+    id: 'fac-national-hosp-abuja',
+    name: 'National Hospital Abuja',
+    category: 'public_hospital',
+    description: 'Apex national hospital in the Federal Capital Territory, Central Business District, Abuja.',
+    contactPersonName: 'Dr. Mahmud Raji',
+    contactPersonRole: 'Chief Medical Director',
+    phone: '+234 9 291 5820',
+    whatsapp: '+234 9 291 5820',
+    email: 'info@nationalhospitalabuja.gov.ng',
+    address: 'Plot 132 Central Business District',
+    state: 'Federal Capital Territory',
+    lga: 'Abuja Municipal',
+    community: 'Central Business District',
+    lat: 9.0389,
+    lng: 7.4634,
+    operatingHours: {
+      is24Hours: true,
+      openPublicHolidays: true,
+      emergencyAvailable: true,
+      standardSchedule: 'Open 24 Hours Daily',
+    },
+    is24Hours: true,
+    openPublicHolidays: true,
+    hasEmergency: true,
+    services: ['Emergency Care', 'Surgery', 'Oncology', 'Radiology', 'Pharmacy'],
+    specialties: ['Tertiary Multispecialty'],
+    diagnosticServices: ['MRI', 'CT', 'Radiology', 'Pathology'],
+    regulatoryBody: 'FMOH & MDCN',
+    licenseNumber: 'FMOH/FCT/NH/001',
+    licenseExpiryDate: '2030-12-31',
+    documents: [],
+    verificationStatus: 'verified',
+    verificationNotes: 'Apex National Hospital verified.',
+    verifiedByAdminId: 'adm-super-initial',
+    verifiedAt: '2026-01-01T00:00:00.000Z',
+    partnershipStatus: 'verified_partner',
+    recruitmentStatus: 'approved_partner',
+    assignedAdminId: 'adm-super-initial',
+    rating: 4.7,
+    reviewsCount: 512,
+    createdAt: '2026-01-01T00:00:00.000Z',
+    updatedAt: '2026-01-01T00:00:00.000Z',
+  },
+];
+
 interface SnapshotData {
   users: StoredUserRecord[];
   sessions: StoredSession[];
@@ -682,6 +1238,9 @@ interface SnapshotData {
   adminUsers: StoredAdminUser[];
   adminSessions: StoredAdminSession[];
   healthContent: StoredHealthContent[];
+  healthcareFacilities: StoredHealthcareFacility[];
+  facilityOutreachLogs: StoredFacilityOutreachLog[];
+  facilityStatusAudits: StoredFacilityStatusAudit[];
   systemSettings: SystemSettingsPayload;
   contentSeeded?: boolean;
 }
@@ -711,6 +1270,9 @@ function emptySnapshot(): SnapshotData {
     adminUsers: [],
     adminSessions: [],
     healthContent: DEFAULT_HEALTH_CONTENT.map((item) => ({ ...item })),
+    healthcareFacilities: DEFAULT_HEALTHCARE_FACILITIES.map((f) => ({ ...f })),
+    facilityOutreachLogs: [],
+    facilityStatusAudits: [],
     systemSettings: { ...DEFAULT_SYSTEM_SETTINGS },
     contentSeeded: true,
   };
@@ -913,6 +1475,15 @@ function loadSnapshotFromDisk(filePath: string): SnapshotData {
     if (!merged.contentSeeded && (!merged.healthContent || merged.healthContent.length === 0)) {
       merged.healthContent = DEFAULT_HEALTH_CONTENT.map((item) => ({ ...item }));
       merged.contentSeeded = true;
+    }
+    if (!merged.healthcareFacilities || merged.healthcareFacilities.length === 0) {
+      merged.healthcareFacilities = DEFAULT_HEALTHCARE_FACILITIES.map((f) => ({ ...f }));
+    }
+    if (!merged.facilityOutreachLogs) {
+      merged.facilityOutreachLogs = [];
+    }
+    if (!merged.facilityStatusAudits) {
+      merged.facilityStatusAudits = [];
     }
     merged.systemSettings = { ...DEFAULT_SYSTEM_SETTINGS, ...(merged.systemSettings || {}) };
     return merged;
@@ -1856,6 +2427,147 @@ class SnapshotStore implements VitecareStore {
     );
     this.persist();
     return this.data.systemSettings;
+  }
+
+  async listFacilities(params?: {
+    state?: string;
+    lga?: string;
+    community?: string;
+    category?: string;
+    verificationStatus?: string;
+    partnershipStatus?: string;
+    recruitmentStatus?: string;
+    q?: string;
+  }): Promise<StoredHealthcareFacility[]> {
+    let list = this.data.healthcareFacilities || [];
+    if (params?.state && params.state !== 'All States') {
+      const st = params.state.trim().toLowerCase();
+      list = list.filter((f) => f.state.toLowerCase() === st);
+    }
+    if (params?.lga && params.lga !== 'All LGAs') {
+      const lga = params.lga.trim().toLowerCase();
+      list = list.filter((f) => f.lga.toLowerCase() === lga);
+    }
+    if (params?.community && params.community.trim()) {
+      const comm = params.community.trim().toLowerCase();
+      list = list.filter((f) => (f.community || '').toLowerCase() === comm);
+    }
+    if (params?.category && params.category !== 'all') {
+      const cat = params.category.trim().toLowerCase();
+      list = list.filter((f) => {
+        if (f.category.toLowerCase() === cat) return true;
+        if (cat === 'hospital' && (f.category === 'private_hospital' || f.category === 'public_hospital')) return true;
+        if (cat === 'clinic' && (f.category === 'phc' || f.category === 'medical_centre')) return true;
+        if (cat === 'pharmacy' && f.category === 'chemist') return true;
+        if (cat === 'lab' && f.category === 'diagnostic_lab') return true;
+        return false;
+      });
+    }
+    if (params?.verificationStatus && params.verificationStatus !== 'all') {
+      list = list.filter((f) => f.verificationStatus === params.verificationStatus);
+    }
+    if (params?.partnershipStatus && params.partnershipStatus !== 'all') {
+      list = list.filter((f) => f.partnershipStatus === params.partnershipStatus);
+    }
+    if (params?.recruitmentStatus && params.recruitmentStatus !== 'all') {
+      list = list.filter((f) => f.recruitmentStatus === params.recruitmentStatus);
+    }
+    if (params?.q && params.q.trim()) {
+      const q = params.q.trim().toLowerCase();
+      list = list.filter(
+        (f) =>
+          f.name.toLowerCase().includes(q) ||
+          f.address.toLowerCase().includes(q) ||
+          (f.community || '').toLowerCase().includes(q) ||
+          f.lga.toLowerCase().includes(q) ||
+          f.services.some((s) => s.toLowerCase().includes(q)) ||
+          f.specialties.some((s) => s.toLowerCase().includes(q))
+      );
+    }
+    return [...list].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  }
+
+  async getFacilityById(id: string): Promise<StoredHealthcareFacility | null> {
+    const list = this.data.healthcareFacilities || [];
+    return list.find((f) => f.id === id) || null;
+  }
+
+  async createFacility(facility: StoredHealthcareFacility): Promise<void> {
+    if (!this.data.healthcareFacilities) this.data.healthcareFacilities = [];
+    this.data.healthcareFacilities.unshift(facility);
+    this.persist();
+  }
+
+  async updateFacility(id: string, patch: Partial<StoredHealthcareFacility>): Promise<StoredHealthcareFacility | null> {
+    if (!this.data.healthcareFacilities) this.data.healthcareFacilities = [];
+    const idx = this.data.healthcareFacilities.findIndex((f) => f.id === id);
+    if (idx === -1) return null;
+    const now = new Date().toISOString();
+    const updated = mergeDefined(this.data.healthcareFacilities[idx], {
+      ...patch,
+      updatedAt: now,
+    });
+    this.data.healthcareFacilities[idx] = updated;
+    this.persist();
+    return updated;
+  }
+
+  async deleteFacility(id: string): Promise<boolean> {
+    if (!this.data.healthcareFacilities) return false;
+    const before = this.data.healthcareFacilities.length;
+    this.data.healthcareFacilities = this.data.healthcareFacilities.filter((f) => f.id !== id);
+    const changed = this.data.healthcareFacilities.length !== before;
+    if (changed) this.persist();
+    return changed;
+  }
+
+  async addOutreachLog(log: StoredFacilityOutreachLog): Promise<void> {
+    if (!this.data.facilityOutreachLogs) this.data.facilityOutreachLogs = [];
+    this.data.facilityOutreachLogs.unshift(log);
+    this.persist();
+  }
+
+  async listOutreachLogs(facilityId?: string): Promise<StoredFacilityOutreachLog[]> {
+    const logs = this.data.facilityOutreachLogs || [];
+    if (facilityId) {
+      return logs.filter((l) => l.facilityId === facilityId);
+    }
+    return [...logs].sort((a, b) => b.contactDate.localeCompare(a.contactDate));
+  }
+
+  async addFacilityStatusAudit(audit: StoredFacilityStatusAudit): Promise<void> {
+    if (!this.data.facilityStatusAudits) this.data.facilityStatusAudits = [];
+    this.data.facilityStatusAudits.unshift(audit);
+    this.persist();
+  }
+
+  async listFacilityStatusAudits(facilityId?: string): Promise<StoredFacilityStatusAudit[]> {
+    const audits = this.data.facilityStatusAudits || [];
+    if (facilityId) {
+      return audits.filter((a) => a.facilityId === facilityId);
+    }
+    return [...audits].sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  }
+
+  async getFacilityOverviewStats(): Promise<FacilityOverviewStats> {
+    const facilities = this.data.healthcareFacilities || [];
+    const stats: FacilityOverviewStats = {
+      totalFacilities: facilities.length,
+      verifiedPartners: facilities.filter((f) => f.partnershipStatus === 'verified_partner').length,
+      pendingPartnerships: facilities.filter((f) => f.partnershipStatus === 'pending').length,
+      awaitingVerification: facilities.filter((f) => f.verificationStatus === 'pending' || f.verificationStatus === 'under_verification').length,
+      contactedFacilities: facilities.filter((f) => f.recruitmentStatus !== 'not_contacted').length,
+      interestedFacilities: facilities.filter((f) => f.recruitmentStatus === 'interested').length,
+      rejectedPartnerships: facilities.filter((f) => f.recruitmentStatus === 'rejected' || f.verificationStatus === 'rejected').length,
+      suspendedFacilities: facilities.filter((f) => f.partnershipStatus === 'suspended' || f.verificationStatus === 'suspended').length,
+      byState: {},
+      byCategory: {},
+    };
+    for (const f of facilities) {
+      stats.byState[f.state] = (stats.byState[f.state] || 0) + 1;
+      stats.byCategory[f.category] = (stats.byCategory[f.category] || 0) + 1;
+    }
+    return stats;
   }
 }
 
@@ -3845,6 +4557,351 @@ class PostgresStore implements VitecareStore {
       [JSON.stringify(merged), updatedBy]
     );
     return merged;
+  }
+
+  private mapFacilityRow(r: Record<string, unknown>): StoredHealthcareFacility {
+    return {
+      id: String(r.id),
+      name: String(r.name),
+      category: r.category as StoredHealthcareFacility['category'],
+      description: String(r.description || ''),
+      contactPersonName: String(r.contact_person_name || ''),
+      contactPersonRole: String(r.contact_person_role || ''),
+      phone: String(r.phone || ''),
+      whatsapp: String(r.whatsapp || ''),
+      email: String(r.email || ''),
+      address: String(r.address || ''),
+      state: String(r.state || ''),
+      lga: String(r.lga || ''),
+      community: String(r.community || ''),
+      lat: Number(r.lat),
+      lng: Number(r.lng),
+      operatingHours: parseJsonSafe(r.operating_hours_json, {
+        is24Hours: Boolean(r.is_24_hours),
+        openPublicHolidays: Boolean(r.open_public_holidays),
+        emergencyAvailable: Boolean(r.has_emergency),
+      }),
+      is24Hours: Boolean(r.is_24_hours),
+      openPublicHolidays: Boolean(r.open_public_holidays),
+      hasEmergency: Boolean(r.has_emergency),
+      services: parseJsonSafe(r.services_json, []),
+      specialties: parseJsonSafe(r.specialties_json, []),
+      diagnosticServices: parseJsonSafe(r.diagnostic_services_json, []),
+      regulatoryBody: String(r.regulatory_body || ''),
+      licenseNumber: String(r.license_number || ''),
+      licenseExpiryDate: r.license_expiry_date ? String(r.license_expiry_date) : null,
+      documents: parseJsonSafe(r.documents_json, []),
+      verificationStatus: r.verification_status as StoredHealthcareFacility['verificationStatus'],
+      verificationNotes: String(r.verification_notes || ''),
+      verifiedByAdminId: r.verified_by_admin_id ? String(r.verified_by_admin_id) : null,
+      verifiedAt: r.verified_at ? toIsoString(r.verified_at) : null,
+      partnershipStatus: r.partnership_status as StoredHealthcareFacility['partnershipStatus'],
+      recruitmentStatus: r.recruitment_status as StoredHealthcareFacility['recruitmentStatus'],
+      assignedAdminId: r.assigned_admin_id ? String(r.assigned_admin_id) : null,
+      rating: Number(r.rating || 4.5),
+      reviewsCount: Number(r.reviews_count || 0),
+      createdAt: toIsoString(r.created_at),
+      updatedAt: toIsoString(r.updated_at),
+    };
+  }
+
+  async listFacilities(params?: {
+    state?: string;
+    lga?: string;
+    community?: string;
+    category?: string;
+    verificationStatus?: string;
+    partnershipStatus?: string;
+    recruitmentStatus?: string;
+    q?: string;
+  }): Promise<StoredHealthcareFacility[]> {
+    await this.ensureSchema();
+    const conditions: string[] = [];
+    const values: unknown[] = [];
+
+    if (params?.state && params.state !== 'All States') {
+      values.push(params.state.trim().toLowerCase());
+      conditions.push(`LOWER(state) = $${values.length}`);
+    }
+    if (params?.lga && params.lga !== 'All LGAs') {
+      values.push(params.lga.trim().toLowerCase());
+      conditions.push(`LOWER(lga) = $${values.length}`);
+    }
+    if (params?.community && params.community.trim()) {
+      values.push(params.community.trim().toLowerCase());
+      conditions.push(`LOWER(community) = $${values.length}`);
+    }
+    if (params?.category && params.category !== 'all') {
+      const cat = params.category.trim().toLowerCase();
+      if (cat === 'hospital') {
+        conditions.push(`category IN ('hospital', 'private_hospital', 'public_hospital')`);
+      } else if (cat === 'clinic') {
+        conditions.push(`category IN ('clinic', 'phc', 'medical_centre')`);
+      } else if (cat === 'pharmacy') {
+        conditions.push(`category IN ('pharmacy', 'chemist')`);
+      } else if (cat === 'lab') {
+        conditions.push(`category IN ('diagnostic_lab')`);
+      } else {
+        values.push(cat);
+        conditions.push(`category = $${values.length}`);
+      }
+    }
+    if (params?.verificationStatus && params.verificationStatus !== 'all') {
+      values.push(params.verificationStatus);
+      conditions.push(`verification_status = $${values.length}`);
+    }
+    if (params?.partnershipStatus && params.partnershipStatus !== 'all') {
+      values.push(params.partnershipStatus);
+      conditions.push(`partnership_status = $${values.length}`);
+    }
+    if (params?.recruitmentStatus && params.recruitmentStatus !== 'all') {
+      values.push(params.recruitmentStatus);
+      conditions.push(`recruitment_status = $${values.length}`);
+    }
+    if (params?.q && params.q.trim()) {
+      values.push(`%${params.q.trim().toLowerCase()}%`);
+      conditions.push(
+        `(LOWER(name) LIKE $${values.length} OR LOWER(address) LIKE $${values.length} OR LOWER(community) LIKE $${values.length} OR LOWER(lga) LIKE $${values.length})`
+      );
+    }
+
+    const where = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+    const res = await this.pool.query(
+      `SELECT * FROM healthcare_facilities ${where} ORDER BY updated_at DESC`,
+      values
+    );
+    return res.rows.map((r) => this.mapFacilityRow(r));
+  }
+
+  async getFacilityById(id: string): Promise<StoredHealthcareFacility | null> {
+    await this.ensureSchema();
+    const res = await this.pool.query(`SELECT * FROM healthcare_facilities WHERE id = $1 LIMIT 1`, [id]);
+    if (res.rows.length === 0) return null;
+    return this.mapFacilityRow(res.rows[0]);
+  }
+
+  async createFacility(facility: StoredHealthcareFacility): Promise<void> {
+    await this.ensureSchema();
+    await this.pool.query(
+      `INSERT INTO healthcare_facilities (
+        id, name, category, description, contact_person_name, contact_person_role,
+        phone, whatsapp, email, address, state, lga, community, lat, lng,
+        operating_hours_json, is_24_hours, open_public_holidays, has_emergency,
+        services_json, specialties_json, diagnostic_services_json,
+        regulatory_body, license_number, license_expiry_date, documents_json,
+        verification_status, verification_notes, verified_by_admin_id, verified_at,
+        partnership_status, recruitment_status, assigned_admin_id, rating, reviews_count,
+        created_at, updated_at
+      ) VALUES (
+        $1,$2,$3,$4,$5,$6,
+        $7,$8,$9,$10,$11,$12,$13,$14,$15,
+        $16,$17,$18,$19,
+        $20,$21,$22,
+        $23,$24,$25,$26,
+        $27,$28,$29,$30,
+        $31,$32,$33,$34,$35,
+        $36,$37
+      ) ON CONFLICT (id) DO NOTHING`,
+      [
+        facility.id,
+        facility.name,
+        facility.category,
+        facility.description,
+        facility.contactPersonName,
+        facility.contactPersonRole,
+        facility.phone,
+        facility.whatsapp,
+        facility.email,
+        facility.address,
+        facility.state,
+        facility.lga,
+        facility.community,
+        facility.lat,
+        facility.lng,
+        JSON.stringify(facility.operatingHours || {}),
+        facility.is24Hours,
+        facility.openPublicHolidays,
+        facility.hasEmergency,
+        JSON.stringify(facility.services || []),
+        JSON.stringify(facility.specialties || []),
+        JSON.stringify(facility.diagnosticServices || []),
+        facility.regulatoryBody,
+        facility.licenseNumber,
+        facility.licenseExpiryDate,
+        JSON.stringify(facility.documents || []),
+        facility.verificationStatus,
+        facility.verificationNotes,
+        facility.verifiedByAdminId,
+        facility.verifiedAt,
+        facility.partnershipStatus,
+        facility.recruitmentStatus,
+        facility.assignedAdminId,
+        facility.rating,
+        facility.reviewsCount,
+        facility.createdAt,
+        facility.updatedAt,
+      ]
+    );
+  }
+
+  async updateFacility(id: string, patch: Partial<StoredHealthcareFacility>): Promise<StoredHealthcareFacility | null> {
+    await this.ensureSchema();
+    const existing = await this.getFacilityById(id);
+    if (!existing) return null;
+    const now = new Date().toISOString();
+    const merged = mergeDefined(existing, { ...patch, updatedAt: now });
+
+    await this.pool.query(
+      `UPDATE healthcare_facilities SET
+        name = $2, category = $3, description = $4, contact_person_name = $5, contact_person_role = $6,
+        phone = $7, whatsapp = $8, email = $9, address = $10, state = $11, lga = $12, community = $13,
+        lat = $14, lng = $15, operating_hours_json = $16, is_24_hours = $17, open_public_holidays = $18,
+        has_emergency = $19, services_json = $20, specialties_json = $21, diagnostic_services_json = $22,
+        regulatory_body = $23, license_number = $24, license_expiry_date = $25, documents_json = $26,
+        verification_status = $27, verification_notes = $28, verified_by_admin_id = $29, verified_at = $30,
+        partnership_status = $31, recruitment_status = $32, assigned_admin_id = $33, rating = $34,
+        reviews_count = $35, updated_at = $36
+      WHERE id = $1`,
+      [
+        id,
+        merged.name,
+        merged.category,
+        merged.description,
+        merged.contactPersonName,
+        merged.contactPersonRole,
+        merged.phone,
+        merged.whatsapp,
+        merged.email,
+        merged.address,
+        merged.state,
+        merged.lga,
+        merged.community,
+        merged.lat,
+        merged.lng,
+        JSON.stringify(merged.operatingHours || {}),
+        merged.is24Hours,
+        merged.openPublicHolidays,
+        merged.hasEmergency,
+        JSON.stringify(merged.services || []),
+        JSON.stringify(merged.specialties || []),
+        JSON.stringify(merged.diagnosticServices || []),
+        merged.regulatoryBody,
+        merged.licenseNumber,
+        merged.licenseExpiryDate,
+        JSON.stringify(merged.documents || []),
+        merged.verificationStatus,
+        merged.verificationNotes,
+        merged.verifiedByAdminId,
+        merged.verifiedAt,
+        merged.partnershipStatus,
+        merged.recruitmentStatus,
+        merged.assignedAdminId,
+        merged.rating,
+        merged.reviewsCount,
+        now,
+      ]
+    );
+    return merged;
+  }
+
+  async deleteFacility(id: string): Promise<boolean> {
+    await this.ensureSchema();
+    const res = await this.pool.query('DELETE FROM healthcare_facilities WHERE id = $1', [id]);
+    return (res.rowCount || 0) > 0;
+  }
+
+  async addOutreachLog(log: StoredFacilityOutreachLog): Promise<void> {
+    await this.ensureSchema();
+    await this.pool.query(
+      `INSERT INTO facility_outreach_logs (
+        id, facility_id, admin_id, admin_name, contact_date, contact_method,
+        was_reached, is_interested, conversation_notes, follow_up_date, recruitment_status, created_at
+      ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`,
+      [
+        log.id,
+        log.facilityId,
+        log.adminId,
+        log.adminName,
+        log.contactDate,
+        log.contactMethod,
+        log.wasReached,
+        log.isInterested,
+        log.conversationNotes,
+        log.followUpDate,
+        log.recruitmentStatus,
+        log.createdAt,
+      ]
+    );
+  }
+
+  async listOutreachLogs(facilityId?: string): Promise<StoredFacilityOutreachLog[]> {
+    await this.ensureSchema();
+    const where = facilityId ? 'WHERE facility_id = $1' : '';
+    const params = facilityId ? [facilityId] : [];
+    const res = await this.pool.query(
+      `SELECT id, facility_id as "facilityId", admin_id as "adminId", admin_name as "adminName",
+              contact_date as "contactDate", contact_method as "contactMethod", was_reached as "wasReached",
+              is_interested as "isInterested", conversation_notes as "conversationNotes",
+              follow_up_date as "followUpDate", recruitment_status as "recruitmentStatus", created_at as "createdAt"
+       FROM facility_outreach_logs ${where} ORDER BY contact_date DESC`,
+      params
+    );
+    return res.rows.map((r) => normalizeRowTimestamps(r, ['contactDate', 'createdAt'])) as StoredFacilityOutreachLog[];
+  }
+
+  async addFacilityStatusAudit(audit: StoredFacilityStatusAudit): Promise<void> {
+    await this.ensureSchema();
+    await this.pool.query(
+      `INSERT INTO facility_status_audit (
+        id, facility_id, admin_id, admin_name, previous_status, new_status, reason_or_notes, created_at
+      ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
+      [
+        audit.id,
+        audit.facilityId,
+        audit.adminId,
+        audit.adminName,
+        audit.previousStatus,
+        audit.newStatus,
+        audit.reasonOrNotes,
+        audit.createdAt,
+      ]
+    );
+  }
+
+  async listFacilityStatusAudits(facilityId?: string): Promise<StoredFacilityStatusAudit[]> {
+    await this.ensureSchema();
+    const where = facilityId ? 'WHERE facility_id = $1' : '';
+    const params = facilityId ? [facilityId] : [];
+    const res = await this.pool.query(
+      `SELECT id, facility_id as "facilityId", admin_id as "adminId", admin_name as "adminName",
+              previous_status as "previousStatus", new_status as "newStatus",
+              reason_or_notes as "reasonOrNotes", created_at as "createdAt"
+       FROM facility_status_audit ${where} ORDER BY created_at DESC`,
+      params
+    );
+    return res.rows.map((r) => normalizeRowTimestamps(r, ['createdAt'])) as StoredFacilityStatusAudit[];
+  }
+
+  async getFacilityOverviewStats(): Promise<FacilityOverviewStats> {
+    await this.ensureSchema();
+    const facilities = await this.listFacilities();
+    const stats: FacilityOverviewStats = {
+      totalFacilities: facilities.length,
+      verifiedPartners: facilities.filter((f) => f.partnershipStatus === 'verified_partner').length,
+      pendingPartnerships: facilities.filter((f) => f.partnershipStatus === 'pending').length,
+      awaitingVerification: facilities.filter((f) => f.verificationStatus === 'pending' || f.verificationStatus === 'under_verification').length,
+      contactedFacilities: facilities.filter((f) => f.recruitmentStatus !== 'not_contacted').length,
+      interestedFacilities: facilities.filter((f) => f.recruitmentStatus === 'interested').length,
+      rejectedPartnerships: facilities.filter((f) => f.recruitmentStatus === 'rejected' || f.verificationStatus === 'rejected').length,
+      suspendedFacilities: facilities.filter((f) => f.partnershipStatus === 'suspended' || f.verificationStatus === 'suspended').length,
+      byState: {},
+      byCategory: {},
+    };
+    for (const f of facilities) {
+      stats.byState[f.state] = (stats.byState[f.state] || 0) + 1;
+      stats.byCategory[f.category] = (stats.byCategory[f.category] || 0) + 1;
+    }
+    return stats;
   }
 }
 

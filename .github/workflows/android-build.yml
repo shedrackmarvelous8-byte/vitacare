@@ -1,0 +1,51 @@
+name: Vitecare 2.0 Android Build & Test CI
+
+on:
+  push:
+    branches: [ "main", "master" ]
+  pull_request:
+    branches: [ "main", "master" ]
+  workflow_dispatch:
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+
+    strategy:
+      matrix:
+        node-version: [ 20.x ]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js ${{ matrix.node-version }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm install
+
+      - name: Run TypeScript typecheck & lint
+        run: npm run lint
+
+      - name: Run backend & unit test suite
+        run: npx --yes tsx --test src/utils/healthLogic.test.ts server/tests/backend.test.ts
+
+      - name: Build production web application
+        run: npm run build
+        env:
+          VITE_GOOGLE_MAPS_API_KEY: ${{ secrets.VITE_GOOGLE_MAPS_API_KEY }}
+
+      - name: Archive Android & Web Production Bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: vitecare-production-bundle
+          path: |
+            dist/
+            package.json
+            server.ts
+            server/
+          retention-days: 30

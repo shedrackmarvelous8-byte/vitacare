@@ -280,12 +280,34 @@ export interface WomensHealthState {
 
 export type FacilityCategory = 'all' | 'hospital' | 'clinic' | 'pharmacy' | 'lab';
 
+export type FacilityDetailedCategory =
+  | 'hospital'
+  | 'private_hospital'
+  | 'public_hospital'
+  | 'clinic'
+  | 'medical_centre'
+  | 'phc'
+  | 'pharmacy'
+  | 'chemist'
+  | 'diagnostic_lab'
+  | 'other';
+
+export type FacilityVerificationBadgeStatus =
+  | 'vitecare-verified'
+  | 'vitecare-pending'
+  | 'external-map';
+
 export interface CareFacility {
   id: string;
   name: string;
   category: Exclude<FacilityCategory, 'all'>;
+  detailedCategory?: FacilityDetailedCategory;
+  description?: string;
+  contactPersonName?: string;
+  contactPersonRole?: string;
   address: string;
   city: string;
+  community?: string;
   lga?: string;
   state: string;
   lat: number;
@@ -293,14 +315,63 @@ export interface CareFacility {
   distanceKm: number;
   rating: number;
   reviewsCount: number;
-  openStatus: 'Open 24 Hours' | 'Open Now' | 'Closes Soon' | 'Closed';
+  openStatus: 'Open 24 Hours' | 'Open Now' | 'Closes Soon' | 'Closed' | 'Hours not listed';
   hours: string;
   phone: string;
+  whatsapp?: string;
+  email?: string;
   website?: string;
   services: string[];
+  specialties?: string[];
+  diagnosticServices?: string[];
+  hasEmergency?: boolean;
+  is24Hours?: boolean;
   acceptsWalkIns: boolean;
   verified: boolean;
-  source?: 'curated-directory' | 'google-places' | 'openstreetmap';
+  partnershipStatus?: 'none' | 'pending' | 'verified_partner' | 'suspended';
+  verificationStatus?: 'unverified' | 'pending' | 'under_verification' | 'verified' | 'rejected' | 'suspended';
+  recruitmentStatus?: string;
+  badgeType?: FacilityVerificationBadgeStatus;
+  source?: 'vitecare-partner' | 'curated-directory' | 'google-places' | 'openstreetmap';
+}
+
+export interface FacilityOutreachLogItem {
+  id: string;
+  facilityId: string;
+  adminId: string;
+  adminName: string;
+  contactDate: string;
+  contactMethod: 'Physical visit' | 'Phone call' | 'WhatsApp' | 'Email';
+  wasReached: boolean;
+  isInterested: 'yes' | 'no' | 'pending' | 'follow_up';
+  conversationNotes: string;
+  followUpDate: string | null;
+  recruitmentStatus: string;
+  createdAt: string;
+}
+
+export interface FacilityStatusAuditItem {
+  id: string;
+  facilityId: string;
+  adminId: string;
+  adminName: string;
+  previousStatus: string;
+  newStatus: string;
+  reasonOrNotes: string;
+  createdAt: string;
+}
+
+export interface FacilityStatsSummary {
+  totalFacilities: number;
+  verifiedPartners: number;
+  pendingPartnerships: number;
+  awaitingVerification: number;
+  contactedFacilities: number;
+  interestedFacilities: number;
+  rejectedPartnerships: number;
+  suspendedFacilities: number;
+  byState: Record<string, number>;
+  byCategory: Record<string, number>;
 }
 
 export interface NotificationSettings {

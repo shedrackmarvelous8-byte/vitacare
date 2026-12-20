@@ -364,4 +364,75 @@ CREATE TABLE IF NOT EXISTS system_settings (
   updated_by TEXT,
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+-- Healthcare Facilities & Partnership Directory
+CREATE TABLE IF NOT EXISTS healthcare_facilities (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  category TEXT NOT NULL CHECK (category IN ('hospital', 'private_hospital', 'public_hospital', 'clinic', 'medical_centre', 'phc', 'pharmacy', 'chemist', 'diagnostic_lab', 'other')),
+  description TEXT NOT NULL DEFAULT '',
+  contact_person_name TEXT NOT NULL DEFAULT '',
+  contact_person_role TEXT NOT NULL DEFAULT '',
+  phone TEXT NOT NULL DEFAULT '',
+  whatsapp TEXT NOT NULL DEFAULT '',
+  email TEXT NOT NULL DEFAULT '',
+  address TEXT NOT NULL,
+  state TEXT NOT NULL,
+  lga TEXT NOT NULL,
+  community TEXT NOT NULL DEFAULT '',
+  lat DOUBLE PRECISION NOT NULL,
+  lng DOUBLE PRECISION NOT NULL,
+  operating_hours_json JSONB NOT NULL DEFAULT '{}',
+  is_24_hours BOOLEAN NOT NULL DEFAULT FALSE,
+  open_public_holidays BOOLEAN NOT NULL DEFAULT FALSE,
+  has_emergency BOOLEAN NOT NULL DEFAULT FALSE,
+  services_json JSONB NOT NULL DEFAULT '[]',
+  specialties_json JSONB NOT NULL DEFAULT '[]',
+  diagnostic_services_json JSONB NOT NULL DEFAULT '[]',
+  regulatory_body TEXT NOT NULL DEFAULT '',
+  license_number TEXT NOT NULL DEFAULT '',
+  license_expiry_date TEXT,
+  documents_json JSONB NOT NULL DEFAULT '[]',
+  verification_status TEXT NOT NULL DEFAULT 'pending' CHECK (verification_status IN ('unverified', 'pending', 'under_verification', 'verified', 'rejected', 'suspended')),
+  verification_notes TEXT NOT NULL DEFAULT '',
+  verified_by_admin_id TEXT,
+  verified_at TIMESTAMPTZ,
+  partnership_status TEXT NOT NULL DEFAULT 'pending' CHECK (partnership_status IN ('none', 'pending', 'verified_partner', 'suspended')),
+  recruitment_status TEXT NOT NULL DEFAULT 'not_contacted' CHECK (recruitment_status IN ('not_contacted', 'contacted', 'awaiting_response', 'interested', 'not_interested', 'follow_up_required', 'application_pending', 'under_verification', 'approved_partner', 'rejected', 'suspended')),
+  assigned_admin_id TEXT,
+  rating DOUBLE PRECISION NOT NULL DEFAULT 4.5,
+  reviews_count INTEGER NOT NULL DEFAULT 0,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_facilities_location ON healthcare_facilities(state, lga, community);
+CREATE INDEX IF NOT EXISTS idx_facilities_status ON healthcare_facilities(verification_status, partnership_status);
+
+CREATE TABLE IF NOT EXISTS facility_outreach_logs (
+  id TEXT PRIMARY KEY,
+  facility_id TEXT NOT NULL REFERENCES healthcare_facilities(id) ON DELETE CASCADE,
+  admin_id TEXT NOT NULL,
+  admin_name TEXT NOT NULL,
+  contact_date TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  contact_method TEXT NOT NULL CHECK (contact_method IN ('Physical visit', 'Phone call', 'WhatsApp', 'Email')),
+  was_reached BOOLEAN NOT NULL DEFAULT TRUE,
+  is_interested TEXT NOT NULL DEFAULT 'pending' CHECK (is_interested IN ('yes', 'no', 'pending', 'follow_up')),
+  conversation_notes TEXT NOT NULL DEFAULT '',
+  follow_up_date TEXT,
+  recruitment_status TEXT NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_facility_outreach_fac ON facility_outreach_logs(facility_id, contact_date);
+
+CREATE TABLE IF NOT EXISTS facility_status_audit (
+  id TEXT PRIMARY KEY,
+  facility_id TEXT NOT NULL REFERENCES healthcare_facilities(id) ON DELETE CASCADE,
+  admin_id TEXT NOT NULL,
+  admin_name TEXT NOT NULL,
+  previous_status TEXT NOT NULL,
+  new_status TEXT NOT NULL,
+  reason_or_notes TEXT NOT NULL DEFAULT '',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_facility_status_audit ON facility_status_audit(facility_id, created_at);
 `;

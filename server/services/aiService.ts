@@ -41,6 +41,7 @@ export interface ClinicalTriageInput {
   multimodalAttachments?: MultimodalAttachmentPart[];
   medicalEvidenceBlock?: string;
   retrievalNotes?: string[];
+  facilityContext?: string;
 }
 
 export interface ClinicalTriageOutput {
@@ -717,6 +718,14 @@ HOW TO RESPOND BY SITUATION:
      • Advise third: Guide the user toward qualified reproductive-health clinicians or accredited clinics for verified medication, accurate dating, and confidential care consistent with local laws, and list urgent emergency warning signs in safetyWarning (heavy bleeding soaking 2+ pads/hour for 2 consecutive hours, severe abdominal or one-sided pelvic pain, shoulder pain, fever/chills, dizziness/fainting, or foul-smelling discharge).
    - Set messageType="chat" (or "symptom-guidance" if active physical symptoms are reported) and urgencyLevel="routine-visit" (or "emergency" if red-flag symptoms are described).
 
+8. NEARBY HEALTHCARE FACILITIES & VERIFIED CLINICAL PARTNERS:
+   - When the user asks where to go for medical care, a physical checkup, medication, prescription filling, diagnostic tests, or emergency attention (or when their reported symptoms warrant in-person clinical evaluation):
+   - Check the provided "VERIFIED & LOCAL HEALTHCARE DIRECTORY" in the prompt context.
+   - Always prioritize Vitecare Verified Partners over external map listings.
+   - Name the actual facilities, their community/address, available contact phone/WhatsApp, and key services directly.
+   - Never invent hospital names, fake phone numbers, non-existent street addresses, or imaginary facilities.
+   - Remind the user they can also open the "Nearby Care" tab in Vitecare to see interactive maps and directions.
+
 STYLE:
 - Warm, calm, clear, authoritative yet approachable — like an attentive physician explaining things honestly.
 - Use clean, readable paragraphs without bloated markdown symbols.
@@ -837,6 +846,7 @@ export async function runClinicalTriage(
       ? `SOURCE RETRIEVAL NOTES:\n${params.retrievalNotes.map((n) => `- ${n}`).join('\n')}`
       : '',
     params.attachmentOcrContext ? `ATTACHED DOCUMENT / OCR CONTEXT:\n${params.attachmentOcrContext}` : '',
+    params.facilityContext ? `VERIFIED & LOCAL HEALTHCARE DIRECTORY:\n${params.facilityContext}` : '',
     recentTurns ? `Recent conversation:\n${recentTurns}` : '',
     `Current user message: ${params.userMessage}`,
   ]

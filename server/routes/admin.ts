@@ -1,6 +1,6 @@
 import { Router } from 'express';
 import type { AdminRole, VitecareStore } from '../db/store.ts';
-import type { AuthenticatedRequest } from '../types.ts';
+import type { AuthenticatedRequest, StoredHealthcareFacility, StoredFacilityOutreachLog, StoredFacilityStatusAudit, FacilityDetailedCategory, FacilityVerificationStatus, FacilityPartnershipStatus, FacilityRecruitmentStatus } from '../types.ts';
 import { requireAuth } from '../middleware/auth.ts';
 import {
   ADMIN_SESSION_TTL_MS,
@@ -940,6 +940,399 @@ export function createAdminRouter(store: VitecareStore): Router {
       });
 
       res.json({ ok: true, settings });
+    })
+  );
+
+  // 9. Healthcare Facilities & Partnerships Management
+  router.get(
+    '/admin/facilities',
+    requireAdminAuth(store),
+    requireAdminRole(store, ALL_ADMIN_ROLES),
+    asyncRoute(async (req, res) => {
+      const q = typeof req.query.q === 'string' ? req.query.q : undefined;
+      const state = typeof req.query.state === 'string' ? req.query.state : undefined;
+      const lga = typeof req.query.lga === 'string' ? req.query.lga : undefined;
+      const community = typeof req.query.community === 'string' ? req.query.community : undefined;
+      const category = typeof req.query.category === 'string' ? req.query.category : undefined;
+      const verificationStatus = typeof req.query.verificationStatus === 'string' ? (req.query.verificationStatus as FacilityVerificationStatus) : undefined;
+      const partnershipStatus = typeof req.query.partnershipStatus === 'string' ? (req.query.partnershipStatus as FacilityPartnershipStatus) : undefined;
+      const recruitmentStatus = typeof req.query.recruitmentStatus === 'string' ? (req.query.recruitmentStatus as FacilityRecruitmentStatus) : undefined;
+
+      const facilities = await store.listFacilities({
+        q,
+        state,
+        lga,
+        community,
+        category,
+        verificationStatus,
+        partnershipStatus,
+        recruitmentStatus,
+      });
+
+      res.json({ ok: true, facilities, total: facilities.length });
+    })
+  );
+
+  router.get(
+    '/admin/facilities/stats',
+    requireAdminAuth(store),
+    requireAdminRole(store, ALL_ADMIN_ROLES),
+    asyncRoute(async (_req, res) => {
+      const stats = await store.getFacilityOverviewStats();
+      res.json({ ok: true, stats });
+    })
+  );
+
+  router.get(
+    '/admin/facilities/:id',
+    requireAdminAuth(store),
+    requireAdminRole(store, ALL_ADMIN_ROLES),
+    asyncRoute(async (req, res) => {
+      const id = req.params.id;
+      const facility = await store.getFacilityById(id);
+      if (!facility) {
+        res.status(404).json({ ok: false, error: 'Healthcare facility not found.' });
+        return;
+      }
+
+      const [outreachLogs, statusAudits] = await Promise.all([
+        store.listOutreachLogs(id),
+        store.listFacilityStatusAudits(id),
+      ]);
+
+      res.json({
+        ok: true,
+        facility,
+        outreachLogs,
+        statusAudits,
+      });
+    })
+  );
+
+  router.post(
+    '/admin/facilities',
+    requireAdminAuth(store),
+    requireAdminRole(store, MANAGE_ROLES),
+    asyncRoute<AuthenticatedRequest>(async (req, res) => {
+      const actor = req.admin!;
+      const body = req.body || {};
+
+      const name = typeof body.name === 'string' ? body.name.trim() : '';
+      const detailedCategory = typeof body.detailedCategory === 'string' ? (body.detailedCategory as FacilityDetailedCategory) : 'clinic';
+      const address = typeof body.address === 'string' ? body.address.trim() : '';
+      const state = typeof body.state === 'string' ? body.state.trim() : '';
+      const lga = typeof body.lga === 'string' ? body.lga.trim() : '';
+      const community = typeof body.community === 'string' ? body.community.trim() : '';
+      const phone = typeof body.phone === 'string' ? body.phone.trim() : '';
+
+      if (!name) {
+        res.status(400).json({ ok: false, error: 'Facility name is required.' });
+        return;
+      }
+      if (!address || !state || !lga || !community) {
+        res.status(400).json({ ok: false, error: 'Full location hierarchy (State, LGA, Community, Address) is required.' });
+        return;
+      }
+
+      const now = new Date().toISOString();
+      const facilityId = newId('fac');
+
+      const facilityData: StoredHealthcareFacility = {
+        id: facilityId,
+        name,
+        category: detailedCategory,
+        description: typeof body.description === 'string' ? body.description.trim() : '',
+        contactPersonName: typeof body.contactPersonName === 'string' ? body.contactPersonName.trim() : '',
+        contactPersonRole: typeof body.contactPersonRole === 'string' ? body.contactPersonRole.trim() : '',
+        phone,
+        whatsapp: typeof body.whatsapp === 'string' ? body.whatsapp.trim() : '',
+        email: typeof body.email === 'string' ? body.email.trim() : '',
+        address,
+        state,
+        lga,
+        community,
+        lat: typeof body.lat === 'number' ? body.lat : 0,
+        lng: typeof body.lng === 'number' ? body.lng : 0,
+        operatingHours: body.operatingHours && typeof body.operatingHours === 'object' ? body.operatingHours : {
+          is24Hours: Boolean(body.isOpen24Hours || body.is24Hours),
+          openPublicHolidays: true,
+          emergencyAvailable: Boolean(body.emergencyServices || body.hasEmergency),
+        },
+        is24Hours: Boolean(body.isOpen24Hours || body.is24Hours),
+        openPublicHolidays: true,
+        hasEmergency: Boolean(body.emergencyServices || body.hasEmergency),
+        services: Array.isArray(body.services) ? body.services.filter(Boolean) : ['General Consultation'],
+        specialties: Array.isArray(body.specialties) ? body.specialties.filter(Boolean) : [],
+        diagnosticServices: Array.isArray(body.diagnosticCapabilities || body.diagnosticServices) ? (body.diagnosticCapabilities || body.diagnosticServices).filter(Boolean) : [],
+        regulatoryBody: typeof body.regulatoryBody === 'string' ? body.regulatoryBody.trim() : '',
+        licenseNumber: typeof body.licenseNumber === 'string' ? body.licenseNumber.trim() : '',
+        licenseExpiryDate: null,
+        documents: [],
+        verificationStatus: 'pending',
+        verificationNotes: typeof body.verifiedNotes === 'string' ? body.verifiedNotes.trim() : '',
+        verifiedByAdminId: null,
+        verifiedAt: null,
+        partnershipStatus: 'none',
+        recruitmentStatus: (body.recruitmentStatus as FacilityRecruitmentStatus) || 'not_contacted',
+        assignedAdminId: actor.id,
+        rating: 4.5,
+        reviewsCount: 1,
+        createdAt: now,
+        updatedAt: now,
+      };
+
+      await store.createFacility(facilityData);
+      const created = (await store.getFacilityById(facilityId)) || facilityData;
+
+      await logSecurityEvent(store, {
+        userId: actor.id,
+        eventType: 'admin_facility_created',
+        resourceType: 'healthcare_facility',
+        resourceId: created.id,
+        outcome: 'allowed',
+        ipAddress: req.ip,
+        details: { name: created.name, community: created.community, lga: created.lga, state: created.state },
+      });
+
+      res.status(201).json({ ok: true, facility: created });
+    })
+  );
+
+  router.put(
+    '/admin/facilities/:id',
+    requireAdminAuth(store),
+    requireAdminRole(store, MANAGE_ROLES),
+    asyncRoute<AuthenticatedRequest>(async (req, res) => {
+      const actor = req.admin!;
+      const id = req.params.id;
+      const existing = await store.getFacilityById(id);
+      if (!existing) {
+        res.status(404).json({ ok: false, error: 'Healthcare facility not found.' });
+        return;
+      }
+
+      const body = req.body || {};
+      const patch: Partial<StoredHealthcareFacility> = {};
+
+      if (typeof body.name === 'string' && body.name.trim()) patch.name = body.name.trim();
+      if (typeof body.detailedCategory === 'string') patch.category = body.detailedCategory as FacilityDetailedCategory;
+      if (typeof body.description === 'string') patch.description = body.description.trim();
+      if (typeof body.address === 'string') patch.address = body.address.trim();
+      if (typeof body.state === 'string') patch.state = body.state.trim();
+      if (typeof body.lga === 'string') patch.lga = body.lga.trim();
+      if (typeof body.community === 'string') patch.community = body.community.trim();
+      if (typeof body.phone === 'string') patch.phone = body.phone.trim();
+      if (typeof body.email === 'string') patch.email = body.email.trim();
+      if (typeof body.whatsapp === 'string') patch.whatsapp = body.whatsapp.trim();
+      if (typeof body.lat === 'number') patch.lat = body.lat;
+      if (typeof body.lng === 'number') patch.lng = body.lng;
+      if (Array.isArray(body.services)) patch.services = body.services.filter(Boolean);
+      if (Array.isArray(body.specialties)) patch.specialties = body.specialties.filter(Boolean);
+      if (Array.isArray(body.diagnosticCapabilities || body.diagnosticServices)) {
+        patch.diagnosticServices = (body.diagnosticCapabilities || body.diagnosticServices).filter(Boolean);
+      }
+      if (body.operatingHours && typeof body.operatingHours === 'object') patch.operatingHours = body.operatingHours;
+      if (typeof body.isOpen24Hours === 'boolean' || typeof body.is24Hours === 'boolean') {
+        patch.is24Hours = Boolean(body.isOpen24Hours || body.is24Hours);
+      }
+      if (typeof body.emergencyServices === 'boolean' || typeof body.hasEmergency === 'boolean') {
+        patch.hasEmergency = Boolean(body.emergencyServices || body.hasEmergency);
+      }
+      if (typeof body.regulatoryBody === 'string') patch.regulatoryBody = body.regulatoryBody.trim();
+      if (typeof body.licenseNumber === 'string') patch.licenseNumber = body.licenseNumber.trim();
+      if (typeof body.verifiedNotes === 'string') patch.verificationNotes = body.verifiedNotes.trim();
+      if (typeof body.contactPersonName === 'string') patch.contactPersonName = body.contactPersonName.trim();
+      if (typeof body.contactPersonRole === 'string') patch.contactPersonRole = body.contactPersonRole.trim();
+
+      const updated = await store.updateFacility(id, patch);
+
+      await logSecurityEvent(store, {
+        userId: actor.id,
+        eventType: 'admin_facility_updated',
+        resourceType: 'healthcare_facility',
+        resourceId: id,
+        outcome: 'allowed',
+        ipAddress: req.ip,
+        details: { updatedFields: Object.keys(patch) },
+      });
+
+      res.json({ ok: true, facility: updated });
+    })
+  );
+
+  router.patch(
+    '/admin/facilities/:id/status',
+    requireAdminAuth(store),
+    requireAdminRole(store, MANAGE_ROLES),
+    asyncRoute<AuthenticatedRequest>(async (req, res) => {
+      const actor = req.admin!;
+      const id = req.params.id;
+      const existing = await store.getFacilityById(id);
+      if (!existing) {
+        res.status(404).json({ ok: false, error: 'Healthcare facility not found.' });
+        return;
+      }
+
+      const body = req.body || {};
+      const patch: Partial<StoredHealthcareFacility> = {};
+      const previousVerificationStatus = existing.verificationStatus;
+      const previousPartnershipStatus = existing.partnershipStatus;
+
+      let statusChanged = false;
+
+      if (body.verificationStatus && ['unverified', 'pending', 'under_verification', 'verified', 'rejected', 'suspended'].includes(body.verificationStatus)) {
+        patch.verificationStatus = body.verificationStatus as FacilityVerificationStatus;
+        if (body.verificationStatus === 'verified') {
+          patch.partnershipStatus = 'verified_partner';
+          patch.verifiedByAdminId = actor.id;
+          patch.verifiedAt = new Date().toISOString();
+        } else if (body.verificationStatus === 'suspended' || body.verificationStatus === 'rejected') {
+          patch.partnershipStatus = 'suspended';
+        }
+        statusChanged = true;
+      }
+
+      if (body.partnershipStatus && ['none', 'pending', 'verified_partner', 'suspended'].includes(body.partnershipStatus)) {
+        patch.partnershipStatus = body.partnershipStatus as FacilityPartnershipStatus;
+        statusChanged = true;
+      }
+
+      if (body.recruitmentStatus && typeof body.recruitmentStatus === 'string') {
+        patch.recruitmentStatus = body.recruitmentStatus as FacilityRecruitmentStatus;
+      }
+
+      if (typeof body.verifiedNotes === 'string') {
+        patch.verificationNotes = body.verifiedNotes.trim();
+      }
+
+      const updated = await store.updateFacility(id, patch);
+
+      if (statusChanged && updated) {
+        await store.addFacilityStatusAudit({
+          id: newId('fsa'),
+          facilityId: id,
+          adminId: actor.id,
+          adminName: actor.name,
+          previousStatus: `${previousVerificationStatus}/${previousPartnershipStatus}`,
+          newStatus: `${updated.verificationStatus}/${updated.partnershipStatus}`,
+          reasonOrNotes: typeof body.reason === 'string' ? body.reason.trim() : (typeof body.notes === 'string' ? body.notes.trim() : 'Status updated by admin'),
+          createdAt: new Date().toISOString(),
+        });
+
+        await logSecurityEvent(store, {
+          userId: actor.id,
+          eventType: 'admin_facility_status_changed',
+          resourceType: 'healthcare_facility',
+          resourceId: id,
+          outcome: 'allowed',
+          ipAddress: req.ip,
+          details: {
+            previous: `${previousVerificationStatus}/${previousPartnershipStatus}`,
+            current: `${updated.verificationStatus}/${updated.partnershipStatus}`,
+            reason: body.reason,
+          },
+        });
+      }
+
+      res.json({ ok: true, facility: updated });
+    })
+  );
+
+  router.post(
+    '/admin/facilities/:id/outreach',
+    requireAdminAuth(store),
+    requireAdminRole(store, ALL_ADMIN_ROLES),
+    asyncRoute<AuthenticatedRequest>(async (req, res) => {
+      const actor = req.admin!;
+      const id = req.params.id;
+      const existing = await store.getFacilityById(id);
+      if (!existing) {
+        res.status(404).json({ ok: false, error: 'Healthcare facility not found.' });
+        return;
+      }
+
+      const body = req.body || {};
+      const contactMethod = body.contactMethod || 'Phone call';
+      const wasReached = Boolean(body.wasReached);
+      const isInterested = Boolean(body.isInterested);
+      const conversationNotes = typeof body.conversationNotes === 'string' ? body.conversationNotes.trim() : '';
+      const followUpDate = typeof body.followUpDate === 'string' ? body.followUpDate.trim() : undefined;
+
+      if (!conversationNotes) {
+        res.status(400).json({ ok: false, error: 'Outreach notes or conversation summary is required.' });
+        return;
+      }
+
+      const outreachLog: StoredFacilityOutreachLog = {
+        id: newId('fol'),
+        facilityId: id,
+        adminId: actor.id,
+        adminName: actor.name,
+        contactDate: new Date().toISOString(),
+        contactMethod,
+        wasReached,
+        isInterested: isInterested ? 'yes' : (wasReached ? 'no' : 'pending'),
+        conversationNotes,
+        followUpDate: followUpDate || null,
+        recruitmentStatus: isInterested ? 'interested' : (wasReached ? 'contacted' : 'not_contacted'),
+        createdAt: new Date().toISOString(),
+      };
+
+      const createdLog = await store.addOutreachLog(outreachLog);
+
+      let nextRecruitmentStatus: FacilityRecruitmentStatus | undefined = body.newRecruitmentStatus;
+      if (!nextRecruitmentStatus) {
+        if (isInterested) {
+          nextRecruitmentStatus = 'interested';
+        } else if (wasReached && !isInterested) {
+          nextRecruitmentStatus = 'contacted';
+        }
+      }
+
+      if (nextRecruitmentStatus) {
+        await store.updateFacility(id, { recruitmentStatus: nextRecruitmentStatus });
+      }
+
+      await logSecurityEvent(store, {
+        userId: actor.id,
+        eventType: 'admin_facility_outreach_logged',
+        resourceType: 'healthcare_facility',
+        resourceId: id,
+        outcome: 'allowed',
+        ipAddress: req.ip,
+        details: { contactMethod, wasReached, isInterested, adminName: actor.name },
+      });
+
+      res.status(201).json({ ok: true, log: createdLog });
+    })
+  );
+
+  router.delete(
+    '/admin/facilities/:id',
+    requireAdminAuth(store),
+    requireAdminRole(store, SUPER_ADMIN_ONLY),
+    asyncRoute<AuthenticatedRequest>(async (req, res) => {
+      const actor = req.admin!;
+      const id = req.params.id;
+      const existing = await store.getFacilityById(id);
+      if (!existing) {
+        res.status(404).json({ ok: false, error: 'Healthcare facility not found.' });
+        return;
+      }
+
+      const deleted = await store.deleteFacility(id);
+
+      await logSecurityEvent(store, {
+        userId: actor.id,
+        eventType: 'admin_facility_deleted',
+        resourceType: 'healthcare_facility',
+        resourceId: id,
+        outcome: 'allowed',
+        ipAddress: req.ip,
+        details: { name: existing.name, state: existing.state, lga: existing.lga, community: existing.community },
+      });
+
+      res.json({ ok: true, deleted });
     })
   );
 
