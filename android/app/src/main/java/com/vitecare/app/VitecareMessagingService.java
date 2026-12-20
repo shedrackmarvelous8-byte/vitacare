@@ -6,76 +6,93 @@ import android.app.PendingIntent;
 import android.content.Context;
 import android.content.Intent;
 import android.os.Build;
+import android.util.Log;
+import androidx.annotation.NonNull;
 import androidx.core.app.NotificationCompat;
 import com.google.firebase.messaging.FirebaseMessagingService;
 import com.google.firebase.messaging.RemoteMessage;
+import java.util.Map;
 
 public class VitecareMessagingService extends FirebaseMessagingService {
-
-    private static final String CHANNEL_ID = "vitecare_health_reminders";
+    private static final String TAG = "VitecareFCM";
+    public static final String CHANNEL_ID = "vitecare_health_reminders";
 
     @Override
-    public void onNewToken(String token) {
+    public void onNewToken(@NonNull String token) {
         super.onNewToken(token);
-        // Token generated / refreshed. Can be synced to backend when user is logged in.
+        Log.d(TAG, "Refreshed FCM token received");
+        getSharedPreferences(MainActivity.PREFS_NAME, MODE_PRIVATE)
+            .edit()
+            .putString(MainActivity.KEY_FCM_TOKEN, token)
+            .apply();
     }
 
     @Override
-    public void onMessageReceived(RemoteMessage remoteMessage) {
+    public void onMessageReceived(@NonNull RemoteMessage remoteMessage) {
         super.onMessageReceived(remoteMessage);
+        Map<String, String> data = remoteMessage.getData();
 
-        String title = "Vitecare Health Notice";
-        String body = "You have a new health update or reminder.";
+        String title = remoteMessage.getNotification() != null && remoteMessage.getNotification().getTitle() != null
+            ? remoteMessage.getNotification().getTitle()
+            : data.getOrDefault("title", "Vitecare Health Update");
+        String body = remoteMessage.getNotification() != null && remoteMessage.getNotification().getBody() != null
+            ? remoteMessage.getNotification().getBody()
+            : data.getOrDefault("body", "Open Vitecare to view your latest update.");
+        String notificationType = data.getOrDefault("notificationType", "system");
+        String route = data.getOrDefault("route", resolveRouteForType(notificationType));
 
-        if (remoteMessage.getNotification() != null) {
-            if (remoteMessage.getNotification().getTitle() != null) {
-                title = remoteMessage.getNotification().getTitle();
-            }
-            if (remoteMessage.getNotification().getBody() != null) {
-                body = remoteMessage.getNotification().getBody();
-            }
-        } else if (remoteMessage.getData().size() > 0) {
-            if (remoteMessage.getData().containsKey("title")) {
-                title = remoteMessage.getData().get("title");
-            }
-            if (remoteMessage.getData().containsKey("body")) {
-                body = remoteMessage.getData().get("body");
-            }
-        }
-
-        showNotification(title, body);
+        showNotification(title, body, notificationType, route);
     }
 
-    private void showNotification(String title, String body) {
-        NotificationManager notificationManager = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+    private String resolveRouteForType(String notificationType) {
+        if ("cycle".equals(notificationType)) {
+            return "womens-health";
+        }
+        if ("appointment".equals(notificationType)) {
+            return "care";
+        }
+        if ("medication".equals(notificationType)) {
+            return "health";
+        }
+        return "home";
+    }
+
+    private void showNotification(String title, String body, String notificationType, String route) {
+        NotificationManager manager = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+        if (manager == null) return;
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             NotificationChannel channel = new NotificationChannel(
-                    CHANNEL_ID,
-                    "Vitecare Health & Medication Reminders",
-                    NotificationManager.IMPORTANCE_HIGH
+                CHANNEL_ID,
+                "Vitecare Health Reminders",
+                NotificationManager.IMPORTANCE_HIGH
             );
-            channel.setDescription("Important health, medication, and account security notifications from Vitecare");
-            notificationManager.createNotificationChannel(channel);
+            channel.setDescription("Medication reminders, cycle predictions, appointment alerts, and health updates");
+            manager.createNotificationChannel(channel);
         }
 
         Intent intent = new Intent(this, MainActivity.class);
-        intent.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP);
-        PendingIntent pendingIntent = PendingIntent.getActivity(
-                this,
-                0,
-                intent,
-                PendingIntent.FLAG_ONE_SHOT | PendingIntent.FLAG_IMMUTABLE
-        );
+        intent.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        intent.putExtra("notificationType", notificationType);
+        intent.putExtra("route", route);
+
+        int flags = PendingIntent.FLAG_UPDATE_CURRENT;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            flags |= PendingIntent.FLAG_IMMUTABLE;
+        }
+
+        int notificationId = (int) (System.currentTimeMillis() & 0x7fffffff);
+        PendingIntent pendingIntent = PendingIntent.getActivity(this, notificationId, intent, flags);
 
         NotificationCompat.Builder builder = new NotificationCompat.Builder(this, CHANNEL_ID)
-                .setSmallIcon(android.R.drawable.ic_dialog_info)
-                .setContentTitle(title)
-                .setContentText(body)
-                .setAutoCancel(true)
-                .setContentIntent(pendingIntent)
-                .setPriority(NotificationCompat.PRIORITY_HIGH);
+            .setSmallIcon(R.mipmap.ic_launcher)
+            .setContentTitle(title)
+            .setContentText(body)
+            .setStyle(new NotificationCompat.BigTextStyle().bigText(body))
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setAutoCancel(true)
+            .setContentIntent(pendingIntent);
 
-        notificationManager.notify((int) System.currentTimeMillis(), builder.build());
+        manager.notify(notificationId, builder.build());
     }
 }

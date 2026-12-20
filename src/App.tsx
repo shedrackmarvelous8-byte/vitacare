@@ -319,6 +319,71 @@ export default function App() {
     };
   }, [isAdminRoute]);
 
+  useEffect(() => {
+    if (!isAuthenticated || typeof window === 'undefined') return;
+    const registerNativeToken = (token?: string) => {
+      const clean = token?.trim();
+      if (!clean || clean.length < 12) return;
+      void vitecareApi.registerDeviceToken(clean, 'android');
+    };
+
+    const nativeWin = window as Window & { __VITECARE_NATIVE_FCM_TOKEN__?: string };
+    registerNativeToken(nativeWin.__VITECARE_NATIVE_FCM_TOKEN__);
+
+    const onNativeFcmToken = (event: Event) => {
+      const custom = event as CustomEvent<{ token?: string }>;
+      registerNativeToken(custom.detail?.token);
+    };
+    window.addEventListener('vitecareFcmToken', onNativeFcmToken);
+    return () => window.removeEventListener('vitecareFcmToken', onNativeFcmToken);
+  }, [isAuthenticated]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const applyNotificationRoute = (detail?: { notificationType?: string; route?: string }) => {
+      if (!detail) return;
+      const target = detail.route || detail.notificationType || '';
+      if (!target) return;
+      if (target === 'womens-health' || target === 'cycle') {
+        setActiveTab('health');
+        setSubView('womens-health');
+      } else if (target === 'health' || target === 'medication') {
+        setActiveTab('health');
+        setSubView('none');
+      } else if (target === 'care' || target === 'appointment') {
+        setActiveTab('care');
+        setSubView('none');
+      } else if (target === 'assistant') {
+        setActiveTab('assistant');
+        setSubView('none');
+      } else if (target === 'profile') {
+        setActiveTab('profile');
+        setSubView('none');
+      } else if (target === 'premium') {
+        setActiveTab('premium');
+        setSubView('none');
+      } else if (target === 'home') {
+        setActiveTab('home');
+        setSubView('none');
+      }
+    };
+
+    const nativeWin = window as Window & {
+      __VITECARE_PENDING_NOTIFICATION__?: { notificationType?: string; route?: string };
+    };
+    if (nativeWin.__VITECARE_PENDING_NOTIFICATION__) {
+      applyNotificationRoute(nativeWin.__VITECARE_PENDING_NOTIFICATION__);
+      delete nativeWin.__VITECARE_PENDING_NOTIFICATION__;
+    }
+
+    const onNotificationTap = (event: Event) => {
+      const custom = event as CustomEvent<{ notificationType?: string; route?: string }>;
+      applyNotificationRoute(custom.detail);
+    };
+    window.addEventListener('vitecareNotificationTap', onNotificationTap);
+    return () => window.removeEventListener('vitecareNotificationTap', onNotificationTap);
+  }, []);
+
   const handleOpenAdmin = () => {
     if (typeof window !== 'undefined' && window.location.pathname !== '/admin') {
       window.history.pushState({}, '', '/admin');

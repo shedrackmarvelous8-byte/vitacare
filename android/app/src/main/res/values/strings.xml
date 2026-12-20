@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">Vitecare</string>
+    <string name="title_activity_main">Vitecare</string>
+    <string name="package_name">com.vitecare.app</string>
+    <string name="custom_url_scheme">com.vitecare.app</string>
+</resources>

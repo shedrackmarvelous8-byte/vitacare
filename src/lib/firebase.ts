@@ -45,8 +45,16 @@ export async function isFcmWebPushSupported(): Promise<boolean> {
 }
 
 export async function requestFcmWebPushToken(): Promise<
-  { ok: true; token: string } | { ok: false; error: string }
+  { ok: true; token: string; platform?: 'android' | 'web' } | { ok: false; error: string }
 > {
+  if (typeof window !== 'undefined') {
+    const nativeWin = window as Window & { __VITECARE_NATIVE_FCM_TOKEN__?: string };
+    const nativeToken = nativeWin.__VITECARE_NATIVE_FCM_TOKEN__?.trim();
+    if (nativeToken && nativeToken.length >= 12) {
+      return { ok: true, token: nativeToken, platform: 'android' };
+    }
+  }
+
   const app = getFcmApp();
   if (!app) {
     return { ok: false, error: 'Firebase Cloud Messaging project config is unavailable.' };

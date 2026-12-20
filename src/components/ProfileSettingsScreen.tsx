@@ -210,14 +210,19 @@ export function ProfileSettingsScreen({
       setPushError(errRes.error);
       return;
     }
-    const regRes = await vitecareApi.registerDeviceToken(tokenRes.token, 'web');
+    const platform = tokenRes.platform || 'web';
+    const regRes = await vitecareApi.registerDeviceToken(tokenRes.token, platform);
     if (!regRes.ok) {
       const errRes = regRes as { ok: false; error: string };
       setPushError(errRes.error);
       return;
     }
     setFcmDeviceCount((c) => (regRes.data.deduplicated ? c : c + 1));
-    setPushNotice('Firebase Cloud Messaging push token registered for this browser.');
+    setPushNotice(
+      platform === 'android'
+        ? 'Firebase Cloud Messaging push token registered for this Android device.'
+        : 'Firebase Cloud Messaging push token registered for this browser.'
+    );
   };
 
   const handleStartPaystack = async () => {
