@@ -20,6 +20,17 @@ type VitecareNativeBridge = {
   getFcmToken?: () => string;
   consumePendingNotificationJson?: () => string;
   openExternalUrl?: (url: string) => void;
+  openAppSettings?: () => void;
+  openLocationSettings?: () => void;
+  getMicrophonePermissionState?: () => 'granted' | 'denied' | 'permanently_denied' | 'not_requested';
+  requestMicrophonePermission?: () => void;
+  isSpeechRecognitionAvailable?: () => boolean;
+  startSpeechRecognition?: (lang: string) => void;
+  stopSpeechRecognition?: () => void;
+  getLocationPermissionState?: () => 'granted' | 'denied' | 'permanently_denied' | 'not_requested';
+  isLocationServicesEnabled?: () => boolean;
+  requestLocationPermission?: () => void;
+  getCurrentLocation?: (timeoutMs?: number) => void;
 };
 
 type CapacitorWindow = Window & {

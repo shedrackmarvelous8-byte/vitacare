@@ -1,3 +1,5 @@
+import { VERIFIED_COMMUNITIES_BY_STATE_LGA } from './nigeriaCommunities.ts';
+
 export interface NigeriaStateLocation {
   code: string;
   name: string;
@@ -1266,13 +1268,12 @@ export function isValidLgaForState(stateName: string, lgaName: string): boolean 
 }
 
 /**
- * Only verified reference communities are listed here.
- * This map is intentionally non-exhaustive; users can always enter their
- * community manually when it is not yet listed for their selected LGA.
+ * Verified Nigerian communities, towns, and LGA headquarters.
+ * All 25 Delta State LGAs and major LGAs across Nigeria are populated;
+ * additional verified communities can be imported via `/api/locations/communities/import`.
  */
-const KNOWN_COMMUNITIES_BY_STATE_LGA: Record<string, readonly string[]> = {
-  'Delta::Okpe': ['Orerokpe'],
-};
+export const KNOWN_COMMUNITIES_BY_STATE_LGA: Record<string, readonly string[]> =
+  VERIFIED_COMMUNITIES_BY_STATE_LGA;
 
 export function getCommunitiesForLga(stateName: string, lgaName: string): readonly string[] {
   const st = getNigeriaStateByName(stateName);

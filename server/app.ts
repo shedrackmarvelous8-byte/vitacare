@@ -13,6 +13,7 @@ import { createPaymentsRouter } from './routes/payments.ts';
 import { createFamilyRouter } from './routes/family.ts';
 import { createAdminRouter } from './routes/admin.ts';
 import { createMedicalRouter } from './routes/medical.ts';
+import { createLocationsRouter } from './routes/locations.ts';
 
 const STATIC_ALLOWED_ORIGINS = new Set([
   'https://localhost',
@@ -112,6 +113,7 @@ export function createApiApp(options: { store: VitecareStore }): express.Express
   app.use('/api/care', createCareRouter(options.store));
   app.use('/api/notifications', createNotificationsRouter(options.store));
   app.use('/api/medical', createMedicalRouter(options.store));
+  app.use('/api/locations', createLocationsRouter(options.store));
   app.use('/api', createPaymentsRouter(options.store));
   app.use('/api/family', createFamilyRouter(options.store));
   app.use('/api', createAdminRouter(options.store));

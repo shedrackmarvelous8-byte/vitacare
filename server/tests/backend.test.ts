@@ -2262,3 +2262,206 @@ test('POST /api/assistant/conversations/:id/messages/stream enforces auth and em
   }
 });
 
+test('Locations API serves verified Delta (25/25 LGAs), honest coverage report, and admin-protected deduplicated bulk import', async () => {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const { clearImportedCommunitiesForTests } = await import('../routes/locations.ts');
+  const importFilePath = path.resolve(process.cwd(), 'data', 'imported-communities.json');
+  const existedBefore = fs.existsSync(importFilePath);
+  const ctx = await startTestServer();
+  try {
+    // 1. States list includes Delta with 25/25 populated LGAs
+    const statesRes = await fetch(`${ctx.baseUrl}/api/locations/states`);
+    assert.equal(statesRes.status, 200);
+    const statesJson = (await statesRes.json()) as {
+      ok: boolean;
+      states: Array<{ name: string; lgaCount: number; populatedLgasCount: number }>;
+    };
+    assert.equal(statesJson.states.length, 37);
+    const delta = statesJson.states.find((s) => s.name === 'Delta');
+    assert.ok(delta);
+    assert.equal(delta.lgaCount, 25);
+    assert.equal(delta.populatedLgasCount, 25);
+
+    // 2. Delta LGAs all marked populated
+    const deltaLgasRes = await fetch(`${ctx.baseUrl}/api/locations/states/Delta/lgas`);
+    assert.equal(deltaLgasRes.status, 200);
+    const deltaLgasJson = (await deltaLgasRes.json()) as {
+      totalLgas: number;
+      lgas: Array<{ name: string; coverageStatus: string; communityCount: number }>;
+    };
+    assert.equal(deltaLgasJson.totalLgas, 25);
+    assert.ok(deltaLgasJson.lgas.every((l) => l.coverageStatus === 'populated' && l.communityCount > 0));
+
+    // 3. Valid State -> LGA returns verified communities; invalid ownership returns 404
+    const okpeRes = await fetch(`${ctx.baseUrl}/api/locations/states/Delta/lgas/Okpe/communities`);
+    assert.equal(okpeRes.status, 200);
+    const okpeJson = (await okpeRes.json()) as { communities: string[]; coverageStatus: string };
+    assert.equal(okpeJson.coverageStatus, 'populated');
+    assert.ok(okpeJson.communities.includes('Orerokpe'));
+
+    const mismatchRes = await fetch(`${ctx.baseUrl}/api/locations/states/Delta/lgas/Ikeja/communities`);
+    assert.equal(mismatchRes.status, 404);
+
+    // 4. Coverage report honestly reports incomplete LGAs nationally
+    const covRes = await fetch(`${ctx.baseUrl}/api/locations/coverage`);
+    assert.equal(covRes.status, 200);
+    const covJson = (await covRes.json()) as {
+      summary: { totalStates: number; populatedLgas: number; incompleteLgas: number; totalCommunities: number };
+    };
+    assert.equal(covJson.summary.totalStates, 37);
+    assert.ok(covJson.summary.populatedLgas >= 25);
+    assert.ok(covJson.summary.incompleteLgas > 0);
+    assert.ok(covJson.summary.totalCommunities >= 200);
+
+    // 5. Bulk import rejects unauthenticated callers (401)
+    const unauthImport = await fetch(`${ctx.baseUrl}/api/locations/communities/import`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ state: 'Delta', lga: 'Okpe', communities: ['Test Town'] }),
+    });
+    assert.equal(unauthImport.status, 401);
+
+    // 6. Bootstrap admin & import deduplicated verified community
+    const bootRes = await fetch(`${ctx.baseUrl}/api/admin/auth/bootstrap`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: 'Geo Admin',
+        email: 'geo-admin@vitecare.test',
+        password: 'StrongAdminPassword123!',
+      }),
+    });
+    assert.equal(bootRes.status, 201);
+    const bootJson = (await bootRes.json()) as { adminSessionToken: string };
+
+    const importRes = await fetch(`${ctx.baseUrl}/api/locations/communities/import`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Admin-Authorization': `Bearer ${bootJson.adminSessionToken}`,
+      },
+      body: JSON.stringify({
+        entries: [
+          { state: 'Zamfara', lga: 'Anka', communities: ['Anka Town', 'anka town'] },
+          { state: 'Delta', lga: 'Ikeja', communities: ['Invalid Ownership'] },
+        ],
+      }),
+    });
+    assert.equal(importRes.status, 200);
+    const importJson = (await importRes.json()) as {
+      ok: boolean;
+      addedCount: number;
+      updatedKeys: string[];
+      errors: string[];
+    };
+    assert.equal(importJson.addedCount, 1);
+    assert.deepEqual(importJson.updatedKeys, ['Zamfara::Anka']);
+    assert.equal(importJson.errors.length, 1);
+
+    const ankaRes = await fetch(`${ctx.baseUrl}/api/locations/states/Zamfara/lgas/Anka/communities`);
+    assert.equal(ankaRes.status, 200);
+    const ankaJson = (await ankaRes.json()) as { communities: string[]; importedCount: number };
+    assert.deepEqual(ankaJson.communities, ['Anka Town']);
+    assert.equal(ankaJson.importedCount, 1);
+  } finally {
+    clearImportedCommunitiesForTests();
+    if (!existedBefore && fs.existsSync(importFilePath)) {
+      fs.unlinkSync(importFilePath);
+    }
+    await ctx.cleanup();
+  }
+});
+
+test('GET /api/care/nearby classifies shop=chemist and healthcare=laboratory and sorts GPS results strictly by distanceKm', async () => {
+  const ctx = await startTestServer();
+  const prevFetch = globalThis.fetch;
+  try {
+    // 1. Unauthenticated returns 401
+    const unauth = await fetch(`${ctx.baseUrl}/api/care/nearby?lat=5.55&lng=5.75`);
+    assert.equal(unauth.status, 401);
+
+    const user = await registerUser(ctx.baseUrl, 'geo-care@example.com', 'Care GPS User');
+    // 2. Without location consent returns 403
+    const noConsent = await fetch(`${ctx.baseUrl}/api/care/nearby?lat=5.55&lng=5.75`, {
+      headers: { Authorization: `Bearer ${user.sessionToken}` },
+    });
+    assert.equal(noConsent.status, 403);
+
+    // Enable location consent
+    await fetch(`${ctx.baseUrl}/api/auth/me`, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${user.sessionToken}`,
+      },
+      body: JSON.stringify({
+        consents: {
+          symptomProcessing: true,
+          localHealthStorage: true,
+          locationForNearbyCare: true,
+          cycleReminders: true,
+        },
+      }),
+    });
+
+    // Mock Overpass API while forwarding localhost calls to real Express test server
+    globalThis.fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes('overpass')) {
+        return new Response(
+          JSON.stringify({
+            elements: [
+              {
+                id: 101,
+                lat: 5.59,
+                lon: 5.79,
+                tags: { name: 'Far General Hospital', amenity: 'hospital' },
+              },
+              {
+                id: 102,
+                lat: 5.551,
+                lon: 5.751,
+                tags: { name: 'Unity Chemist', shop: 'chemist' },
+              },
+              {
+                id: 103,
+                lat: 5.565,
+                lon: 5.765,
+                tags: { name: 'Delta Diagnostics', healthcare: 'laboratory' },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return prevFetch(input, init);
+    };
+
+    const res = await fetch(`${ctx.baseUrl}/api/care/nearby?lat=5.55&lng=5.75&category=all`, {
+      headers: { Authorization: `Bearer ${user.sessionToken}` },
+    });
+    assert.equal(res.status, 200);
+    const data = (await res.json()) as {
+      facilities: Array<{ name: string; category: string; distanceKm: number }>;
+    };
+    const chemist = data.facilities.find((f) => f.name === 'Unity Chemist');
+    const lab = data.facilities.find((f) => f.name === 'Delta Diagnostics');
+    const hospital = data.facilities.find((f) => f.name === 'Far General Hospital');
+    assert.ok(chemist && chemist.category === 'pharmacy', 'Expected shop=chemist to classify as pharmacy');
+    assert.ok(lab && lab.category === 'lab', 'Expected healthcare=laboratory to classify as lab');
+    assert.ok(hospital && hospital.category === 'hospital');
+
+    for (let i = 1; i < data.facilities.length; i++) {
+      assert.ok(
+        data.facilities[i].distanceKm >= data.facilities[i - 1].distanceKm,
+        `Expected ascending distanceKm sort at index ${i}`
+      );
+    }
+  } finally {
+    globalThis.fetch = prevFetch;
+    await ctx.cleanup();
+  }
+});
+
+

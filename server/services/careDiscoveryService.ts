@@ -320,7 +320,7 @@ export async function discoverNearbyCareFacilities(
   // 3. Fallback to OpenStreetMap Overpass if Google Places returned no items or wasn't configured
   if (externalListings.length === 0 && boundingBox) {
     const [s, w, n, e] = boundingBox;
-    const overpassQuery = `[out:json][timeout:10];(node["amenity"~"hospital|clinic|doctors|pharmacy"](${s},${w},${n},${e});way["amenity"~"hospital|clinic|doctors|pharmacy"](${s},${w},${n},${e});node["healthcare"](${s},${w},${n},${e});way["healthcare"](${s},${w},${n},${e}););out center 40;`;
+    const overpassQuery = `[out:json][timeout:10];(node["amenity"~"hospital|clinic|doctors|pharmacy"](${s},${w},${n},${e});way["amenity"~"hospital|clinic|doctors|pharmacy"](${s},${w},${n},${e});node["shop"~"chemist|pharmacy|drugstore"](${s},${w},${n},${e});way["shop"~"chemist|pharmacy|drugstore"](${s},${w},${n},${e});node["healthcare"](${s},${w},${n},${e});way["healthcare"](${s},${w},${n},${e}););out center 50;`;
 
     let rawElements: OverpassElement[] = [];
     for (const endpoint of [
@@ -422,13 +422,17 @@ export async function discoverNearbyCareFacilities(
         const lonVal = el.lon ?? el.center?.lon;
         if (typeof latVal !== 'number' || typeof lonVal !== 'number') continue;
         const tags = el.tags || {};
-        const name = tags.name || tags.amenity || 'Healthcare Facility';
-        const amenity = (tags.amenity || tags.healthcare || 'hospital').toLowerCase();
-        const fCat: CareFacility['category'] = amenity.includes('pharmacy')
-          ? 'pharmacy'
-          : amenity.includes('clinic') || amenity.includes('doctors')
-            ? 'clinic'
-            : 'hospital';
+        const shopTag = (tags as Record<string, string | undefined>).shop || '';
+        const name = tags.name || tags.amenity || shopTag || 'Healthcare Facility';
+        const amenity = (tags.amenity || tags.healthcare || shopTag || 'hospital').toLowerCase();
+        const fCat: CareFacility['category'] =
+          amenity.includes('pharmacy') || amenity.includes('chemist') || amenity.includes('drugstore')
+            ? 'pharmacy'
+            : amenity.includes('laboratory') || amenity.includes('diagnostic') || amenity.includes('medical_lab')
+              ? 'lab'
+              : amenity.includes('clinic') || amenity.includes('doctors')
+                ? 'clinic'
+                : 'hospital';
         const phone = tags.phone || tags.contact_phone || tags['contact:phone'] || 'Contact via directory';
         const hours = tags.opening_hours || 'Hours not listed on OpenStreetMap';
         const addr = tags['addr:street'] || tags.addr_street || `${lgaQuery ? `${lgaQuery}, ` : ''}${stateQuery || 'Nigeria'}`;
@@ -559,6 +563,10 @@ export async function discoverNearbyCareFacilities(
       seenIds.add(fac.id);
       prioritizedList.push(fac);
     }
+  }
+
+  if (hasGps) {
+    prioritizedList.sort(sortByDistance);
   }
 
   const verifiedCount = prioritizedList.filter((f) => f.badgeType === 'vitecare-verified').length;

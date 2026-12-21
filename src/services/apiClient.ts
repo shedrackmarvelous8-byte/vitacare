@@ -1185,6 +1185,69 @@ export const vitecareApi = {
       body: JSON.stringify(op.payload),
     });
   },
+
+  getLocationStates() {
+    return apiFetch<{
+      states: Array<{
+        code: string;
+        name: string;
+        capital: string;
+        zone: string;
+        lgaCount: number;
+        populatedLgasCount: number;
+      }>;
+    }>('/api/locations/states');
+  },
+
+  getLocationLgas(state: string) {
+    return apiFetch<{
+      state: string;
+      code: string;
+      totalLgas: number;
+      lgas: Array<{
+        name: string;
+        communityCount: number;
+        coverageStatus: 'populated' | 'incomplete';
+      }>;
+    }>(`/api/locations/states/${encodeURIComponent(state)}/lgas`);
+  },
+
+  getLocationCommunities(state: string, lga: string) {
+    return apiFetch<{
+      country: string;
+      state: string;
+      lga: string;
+      communities: string[];
+      totalCount: number;
+      staticCount: number;
+      importedCount: number;
+      coverageStatus: 'populated' | 'incomplete';
+      note: string;
+    }>(
+      `/api/locations/states/${encodeURIComponent(state)}/lgas/${encodeURIComponent(lga)}/communities`
+    );
+  },
+
+  getLocationCoverage() {
+    return apiFetch<{
+      summary: {
+        totalStates: number;
+        totalLgas: number;
+        populatedLgas: number;
+        incompleteLgas: number;
+        totalCommunities: number;
+      };
+      states: Array<{
+        state: string;
+        code: string;
+        totalLgas: number;
+        populatedLgas: number;
+        incompleteLgasCount: number;
+        communitiesCount: number;
+        missingLgas: string[];
+      }>;
+    }>('/api/locations/coverage');
+  },
 };
 
 async function adminApiFetch<T>(

@@ -270,11 +270,13 @@ const PRESERVED_ACRONYMS = new Set([
 ]);
 
 interface AndroidTtsBridge {
+  isAvailable?: () => boolean;
   speak?: (text: string, rate: number, pitch: number, volume: number, voiceName: string) => void;
   pause?: () => void;
   resume?: () => void;
   stop?: () => void;
   getVoices?: () => string;
+  getVoicesJson?: () => string;
 }
 
 declare global {
@@ -626,16 +628,78 @@ export class TextToSpeechManager {
           this.synth.onvoiceschanged = () => this.refreshVoices();
         }
       }
+      window.addEventListener('vitecareTtsEvent', this.handleNativeTtsEvent as EventListener);
+      window.addEventListener('vitecareNativeReady', () => {
+        this.refreshVoices();
+        this.emit();
+      });
       window.addEventListener('beforeunload', () => this.stop());
       window.addEventListener('pagehide', () => this.stop());
     }
   }
 
+  private handleNativeTtsEvent = (event: CustomEvent<{
+    type?: string;
+    error?: string;
+    utteranceId?: string;
+  }>): void => {
+    const detail = event?.detail;
+    if (!detail?.type) return;
+    if (detail.type === 'ready') {
+      this.refreshVoices();
+      this.emit();
+      return;
+    }
+    if (!this.usingNativeBridge) return;
+
+    if (detail.type === 'start') {
+      this.status = 'playing';
+      this.error = null;
+      this.emit();
+    } else if (detail.type === 'paused') {
+      this.status = 'paused';
+      this.emit();
+    } else if (detail.type === 'done') {
+      this.usingNativeBridge = false;
+      this.finishPlayback();
+    } else if (detail.type === 'stopped') {
+      // Explicit stop() already resets state synchronously; only clear if initiated externally
+      if (this.status !== 'idle') {
+        this.usingNativeBridge = false;
+        this.status = 'idle';
+        this.activeId = null;
+        this.emit();
+      }
+    } else if (detail.type === 'error') {
+      this.usingNativeBridge = false;
+      const errMsg = detail.error || 'Could not play voice audio on this device.';
+      this.status = 'idle';
+      this.activeId = null;
+      this.error = errMsg;
+      const cb = this.onErrorCallback;
+      this.onErrorCallback = null;
+      this.onEndCallback = null;
+      this.emit();
+      cb?.(errMsg);
+    }
+  };
+
   private getNativeBridge(): AndroidTtsBridge | null {
     if (typeof window === 'undefined') return null;
-    if (window.VitecareAndroidTTS?.speak) return window.VitecareAndroidTTS;
-    if (window.AndroidTTS?.speak) return window.AndroidTTS;
-    return null;
+    const candidate = window.VitecareAndroidTTS?.speak
+      ? window.VitecareAndroidTTS
+      : window.AndroidTTS?.speak
+        ? window.AndroidTTS
+        : null;
+    if (!candidate) return null;
+    if (typeof candidate.isAvailable === 'function') {
+      try {
+        if (!candidate.isAvailable()) return null;
+      } catch {
+        return null;
+      }
+    }
+    return candidate;
   }
 
   private loadPreferences(): void {
@@ -688,6 +752,34 @@ export class TextToSpeechManager {
   }
 
   public refreshVoices(): RankedVoiceOption[] {
+    const bridge = this.getNativeBridge();
+    if (bridge && (typeof bridge.getVoicesJson === 'function' || typeof bridge.getVoices === 'function')) {
+      try {
+        const rawJson = bridge.getVoicesJson ? bridge.getVoicesJson() : bridge.getVoices!();
+        const parsed = JSON.parse(rawJson || '[]') as Array<{
+          name?: string;
+          voiceURI?: string;
+          lang?: string;
+          localService?: boolean;
+          default?: boolean;
+        }>;
+        if (Array.isArray(parsed) && parsed.length > 0) {
+          const fakeVoices = parsed
+            .filter((v) => v && typeof v.name === 'string')
+            .map((v) => ({
+              name: v.name!,
+              voiceURI: v.voiceURI || v.name!,
+              lang: v.lang || 'en-GB',
+              localService: Boolean(v.localService),
+              default: Boolean(v.default),
+            })) as SpeechSynthesisVoice[];
+          this.cachedVoices = rankVoicesForVita(fakeVoices);
+          return this.cachedVoices;
+        }
+      } catch {
+        // Fall through to browser voices
+      }
+    }
     if (!this.synth) return [];
     const rawVoices = this.synth.getVoices() || [];
     this.cachedVoices = rankVoicesForVita(rawVoices);
@@ -782,8 +874,11 @@ export class TextToSpeechManager {
         this.activeId = playbackId;
         this.status = 'playing';
         this.error = null;
-        this.activeVoiceName = 'Device Calm Male Voice';
-        this.activeVoiceLang = 'en';
+        this.onEndCallback = options?.onEnd || null;
+        this.onErrorCallback = options?.onError || null;
+        const selectedVoice = this.resolveSelectedVoice();
+        this.activeVoiceName = selectedVoice?.name || 'Android Device Voice';
+        this.activeVoiceLang = selectedVoice?.lang || 'en-GB';
         this.emit();
         bridge.speak(
           chunks.map((c) => c.text).join(' '),

@@ -37,6 +37,11 @@ import {
   type NigeriaLocationValue,
 } from './NigeriaLocationFields';
 import { vitecareApi } from '../services/apiClient';
+import {
+  openNativeAppSettings,
+  openNativeLocationSettings,
+  requestDeviceLocation,
+} from '../services/nativeDevice';
 
 const GUEST_LOCATION_STORAGE_KEY = 'vitecare_saved_location_v1';
 
@@ -91,7 +96,7 @@ const CATEGORY_TABS: Array<{
   { id: 'all', label: 'All Facilities', icon: MapPin },
   { id: 'hospital', label: 'Hospitals', icon: Hospital },
   { id: 'clinic', label: 'Clinics', icon: Stethoscope },
-  { id: 'pharmacy', label: 'Pharmacies', icon: Pill },
+  { id: 'pharmacy', label: 'Pharmacies / Chemists', icon: Pill },
   { id: 'lab', label: 'Diagnostic Labs', icon: FlaskConical },
 ];
 
@@ -152,6 +157,7 @@ export function NearbyCareScreen({
   const [locationSaveError, setLocationSaveError] = useState('');
   const [locating, setLocating] = useState(false);
   const [showLocationPrompt, setShowLocationPrompt] = useState(false);
+  const [locationRecoveryAction, setLocationRecoveryAction] = useState<'none' | 'app_settings' | 'location_settings'>('none');
 
   const googleApiKey = import.meta.env.VITE_GOOGLE_MAPS_API_KEY || '';
 
@@ -193,10 +199,16 @@ export function NearbyCareScreen({
           if (res.data.facilities[0]) {
             setSelectedFacility(res.data.facilities[0]);
           }
+        } else {
+          const errText = res.error || 'Could not reach the nearby care search service. Please retry or adjust your filters.';
+          setStatusMessage(errText);
         }
       })
       .catch(() => {
-        if (active) setLoadingCare(false);
+        if (active) {
+          setLoadingCare(false);
+          setStatusMessage('Unable to fetch nearby healthcare facilities right now. Please check your connection and try again.');
+        }
       });
 
     return () => {
@@ -390,8 +402,10 @@ export function NearbyCareScreen({
     }
   }, [mapProvider, filtered, activeFacility]);
 
-  const handleUseCurrentLocation = () => {
+  const handleUseCurrentLocation = async () => {
     setShowLocationPrompt(false);
+    setLocationRecoveryAction('none');
+
     if (!isAuthenticated) {
       setStatusMessage('Please sign in to enable precise location-aware healthcare discovery.');
       return;
@@ -402,34 +416,32 @@ export function NearbyCareScreen({
       );
       return;
     }
-    if (!navigator.geolocation) {
-      setStatusMessage('Browser geolocation is not supported on this device.');
+
+    setLocating(true);
+    setStatusMessage('Requesting your device GPS location...');
+    const result = await requestDeviceLocation(15_000);
+    setLocating(false);
+
+    if (!result.ok) {
+      setStatusMessage(result.message);
+      if (result.canOpenAppSettings) {
+        setLocationRecoveryAction('app_settings');
+      } else if (result.canOpenLocationSettings) {
+        setLocationRecoveryAction('location_settings');
+      }
       return;
     }
 
-    setLocating(true);
-    setStatusMessage('Requesting device location permission...');
-    navigator.geolocation.getCurrentPosition(
-      (pos) => {
-        setLocating(false);
-        const userLat = pos.coords.latitude;
-        const userLng = pos.coords.longitude;
-        setUserCoords({ lat: userLat, lng: userLng });
-        setSelectedState('All States');
-        setSelectedLga('All LGAs');
-        setSelectedCommunity('');
-        setMapViewport({ lat: userLat, lng: userLng, zoom: 12 });
-        setStatusMessage(
-          `Centered map on your device location (${userLat.toFixed(2)}, ${userLng.toFixed(2)}) and sorted facilities by live Haversine distance.`
-        );
-      },
-      (err) => {
-        setLocating(false);
-        setStatusMessage(
-          `Location permission unavailable (${err.message}). Select a Nigerian State and LGA manually below.`
-        );
-      },
-      { timeout: 10000, enableHighAccuracy: true }
+    setLocationRecoveryAction('none');
+    const userLat = result.lat;
+    const userLng = result.lng;
+    setUserCoords({ lat: userLat, lng: userLng });
+    setSelectedState('All States');
+    setSelectedLga('All LGAs');
+    setSelectedCommunity('');
+    setMapViewport({ lat: userLat, lng: userLng, zoom: 13 });
+    setStatusMessage(
+      `Using your device GPS (${userLat.toFixed(4)}, ${userLng.toFixed(4)}). Searching real nearby hospitals, clinics, pharmacies, chemists, and labs sorted by distance.`
     );
   };
 
@@ -512,11 +524,31 @@ export function NearbyCareScreen({
 
       {/* Status & Safety Notice */}
       <div className="space-y-3">
-        <div className="rounded-2xl bg-[#F7EEDC] border border-[#EFE1DA] px-4 py-3 flex items-start gap-3">
-          <MapPin className="w-5 h-5 text-[#C44736] shrink-0 mt-0.5" />
-          <p className="text-[14px] text-[#5C4B47] font-medium">
-            {statusMessage}
-          </p>
+        <div className="rounded-2xl bg-[#F7EEDC] border border-[#EFE1DA] px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-start gap-3">
+            <MapPin className="w-5 h-5 text-[#C44736] shrink-0 mt-0.5" />
+            <p className="text-[14px] text-[#5C4B47] font-medium">
+              {statusMessage}
+            </p>
+          </div>
+          {locationRecoveryAction === 'app_settings' && (
+            <button
+              type="button"
+              onClick={() => openNativeAppSettings()}
+              className="min-h-[38px] px-3.5 rounded-xl bg-[#C44736] hover:bg-[#AD3B2B] text-white text-[13px] font-semibold shrink-0"
+            >
+              Open App Settings
+            </button>
+          )}
+          {locationRecoveryAction === 'location_settings' && (
+            <button
+              type="button"
+              onClick={() => openNativeLocationSettings()}
+              className="min-h-[38px] px-3.5 rounded-xl bg-[#C44736] hover:bg-[#AD3B2B] text-white text-[13px] font-semibold shrink-0"
+            >
+              Enable GPS Settings
+            </button>
+          )}
         </div>
 
         <div className="rounded-2xl bg-[#FBE8E8] border border-[#F5C6CB] px-4 py-3 flex items-start gap-3">
@@ -835,7 +867,7 @@ export function NearbyCareScreen({
                           {fac.address} · {fac.lga ? `${fac.lga}, ` : ''}
                           {fac.state}{' '}
                           <span className="tabular-nums font-medium text-[#2A1F1D]">
-                            ({fac.distanceKm} km)
+                            ({fac.distanceKm.toFixed(1)} km)
                           </span>
                         </span>
                       </div>

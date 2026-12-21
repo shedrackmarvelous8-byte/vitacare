@@ -17,28 +17,36 @@ export function VitaVoiceSettingsPanel({ compact = false }: VitaVoiceSettingsPan
   const [prefs, setPrefs] = useState<VitaVoicePreferences>(() => ttsManager.getPreferences());
   const [voices, setVoices] = useState<RankedVoiceOption[]>(() => ttsManager.getAvailableVoices());
   const [snapshot, setSnapshot] = useState<TtsPlaybackSnapshot>(() => ttsManager.getSnapshot());
-  const [supported] = useState<boolean>(() => ttsManager.isSupported());
+  const [supported, setSupported] = useState<boolean>(() => ttsManager.isSupported());
 
   useEffect(() => {
-    const unsubscribe = ttsManager.subscribe((next) => setSnapshot(next));
-
     const refresh = () => {
+      setSupported(ttsManager.isSupported());
       setVoices(ttsManager.refreshVoices());
     };
-    refresh();
 
-    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
-      const synth = window.speechSynthesis;
-      if (typeof synth.addEventListener === 'function') {
-        synth.addEventListener('voiceschanged', refresh);
-        return () => {
-          unsubscribe();
-          synth.removeEventListener('voiceschanged', refresh);
-        };
-      }
+    const unsubscribe = ttsManager.subscribe((next) => {
+      setSnapshot(next);
+      setSupported(ttsManager.isSupported());
+    });
+
+    refresh();
+    window.addEventListener('vitecareTtsEvent', refresh);
+    window.addEventListener('vitecareNativeReady', refresh);
+
+    const synth = typeof window !== 'undefined' && 'speechSynthesis' in window ? window.speechSynthesis : null;
+    if (synth && typeof synth.addEventListener === 'function') {
+      synth.addEventListener('voiceschanged', refresh);
     }
 
-    return unsubscribe;
+    return () => {
+      unsubscribe();
+      window.removeEventListener('vitecareTtsEvent', refresh);
+      window.removeEventListener('vitecareNativeReady', refresh);
+      if (synth && typeof synth.removeEventListener === 'function') {
+        synth.removeEventListener('voiceschanged', refresh);
+      }
+    };
   }, []);
 
   const isTesting = snapshot.activeId === 'vita-voice-test' && snapshot.status !== 'idle';

@@ -21,6 +21,7 @@ import {
   isValidLgaForState,
   NIGERIA_STATES,
 } from '../data/nigeriaLocations';
+import { VERIFIED_COMMUNITIES_BY_STATE_LGA } from '../data/nigeriaCommunities';
 import { CARE_FACILITIES } from '../data/seedData';
 import type { CareFacility } from '../types/vitecare';
 import {
@@ -48,6 +49,7 @@ import {
 } from '../services/offlineSync';
 import {
   DEFAULT_VITA_VOICE_PREFS,
+  TextToSpeechManager,
   clampPitch,
   clampRate,
   clampVolume,
@@ -56,6 +58,8 @@ import {
   scoreMaleVoice,
   splitIntoSpeechChunks,
 } from './speech';
+import { requestDeviceLocation } from '../services/nativeDevice';
+import { analyzeDraftCorrection } from './textCorrection';
 
 test('calculateCycleStatus identifies menstrual, follicular, ovulation, and luteal phases accurately', () => {
   const menstrual = calculateCycleStatus('2026-12-01', 28, 5, '2026-12-03');
@@ -426,11 +430,37 @@ test('Nigeria State -> LGA -> Community hierarchy validates LGA ownership and re
   assert.equal(isValidLgaForState('Delta', 'Ikeja'), false);
   assert.equal(isValidLgaForState('Delta', 'Abuja Municipal'), false);
 
-  // Verified reference community for Delta -> Okpe
-  assert.deepEqual(getCommunitiesForLga('Delta', 'Okpe'), ['Orerokpe']);
+  // Verified communities for Delta -> Okpe and Lagos -> Ikeja
+  const okpeCommunities = getCommunitiesForLga('Delta', 'Okpe');
+  assert.ok(okpeCommunities.includes('Orerokpe'));
+  assert.ok(okpeCommunities.includes('Osubi'));
+  assert.ok(okpeCommunities.includes('Adeje'));
+
+  const ikejaCommunities = getCommunitiesForLga('Lagos', 'Ikeja');
+  assert.ok(ikejaCommunities.includes('Alausa'));
+  assert.ok(ikejaCommunities.includes('Opebi'));
+
+  // All 25 Delta State LGAs have verified non-empty communities
+  const deltaLgas = getLgasForState('Delta');
+  assert.equal(deltaLgas.length, 25);
+  for (const lga of deltaLgas) {
+    const comms = getCommunitiesForLga('Delta', lga);
+    assert.ok(comms.length > 0, `Expected verified communities for Delta -> ${lga}`);
+  }
+
+  // Zero duplicate communities (case-insensitive) within any populated LGA
+  for (const [key, list] of Object.entries(VERIFIED_COMMUNITIES_BY_STATE_LGA)) {
+    const seen = new Set<string>();
+    for (const comm of list) {
+      const norm = comm.trim().toLowerCase();
+      assert.ok(norm.length > 0, `Blank community in ${key}`);
+      assert.ok(!seen.has(norm), `Duplicate community "${comm}" found in ${key}`);
+      seen.add(norm);
+    }
+  }
 
   // Unmapped LGA returns empty list (no invented communities)
-  assert.deepEqual(getCommunitiesForLga('Lagos', 'Ikeja'), []);
+  assert.deepEqual(getCommunitiesForLga('Zamfara', 'Anka'), []);
   assert.deepEqual(getCommunitiesForLga('Delta', 'Ikeja'), []);
 
   // Verified Okpe viewport coordinates
@@ -656,4 +686,223 @@ test('vitecareApi.pingHealth deduplicates concurrent calls and short-circuits wi
     (globalThis as { window?: unknown }).window = prevWindow;
   }
 });
+
+test('TextToSpeechManager uses native Android TTS bridge with pause/resume/stop, speed, and no overlap', () => {
+  const prevWindow = (globalThis as { window?: unknown }).window;
+  const listeners = new Map<string, Set<(ev: CustomEvent) => void>>();
+  const calls: Array<{ fn: string; args?: unknown[] }> = [];
+  let nativeAvailable = true;
+
+  const dispatch = (type: string, detail: Record<string, unknown>) => {
+    const ev = { type, detail } as CustomEvent;
+    for (const fn of listeners.get(type) || []) fn(ev);
+  };
+
+  try {
+    (globalThis as { window?: unknown }).window = {
+      localStorage: {
+        getItem: () => null,
+        setItem: () => {},
+      },
+      addEventListener: (type: string, cb: (ev: CustomEvent) => void) => {
+        if (!listeners.has(type)) listeners.set(type, new Set());
+        listeners.get(type)!.add(cb);
+      },
+      removeEventListener: (type: string, cb: (ev: CustomEvent) => void) => {
+        listeners.get(type)?.delete(cb);
+      },
+      dispatchEvent: (ev: CustomEvent) => {
+        dispatch(ev.type, ev.detail);
+        return true;
+      },
+      VitecareAndroidTTS: {
+        isAvailable: () => nativeAvailable,
+        getVoicesJson: () =>
+          JSON.stringify([
+            { name: 'Google UK English Male', voiceURI: 'en-gb-x-gbb', lang: 'en-GB', localService: true },
+          ]),
+        speak: (...args: unknown[]) => calls.push({ fn: 'speak', args }),
+        pause: () => calls.push({ fn: 'pause' }),
+        resume: () => calls.push({ fn: 'resume' }),
+        stop: () => calls.push({ fn: 'stop' }),
+      },
+    };
+
+    const manager = new TextToSpeechManager();
+    assert.equal(manager.isSupported(), true);
+    const voices = manager.refreshVoices();
+    assert.equal(voices.length, 1);
+    assert.equal(voices[0].voice.voiceURI, 'en-gb-x-gbb');
+
+    let ended = false;
+    let errored: string | null = null;
+    manager.play('Drink plenty of water.', {
+      id: 'msg-1',
+      rate: 1.12,
+      onEnd: () => {
+        ended = true;
+      },
+      onError: (msg) => {
+        errored = msg;
+      },
+    });
+    assert.equal(manager.getSnapshot().status, 'playing');
+    const speakCall = calls.find((c) => c.fn === 'speak');
+    assert.ok(speakCall);
+    assert.equal(speakCall!.args![1], 1.12);
+
+    // Second play() stops active session first to prevent overlap
+    manager.play('Rest calmly.', { id: 'msg-2', onEnd: () => { ended = true; } });
+    assert.ok(calls.some((c) => c.fn === 'stop'));
+    assert.equal(manager.getSnapshot().activeId, 'msg-2');
+
+    // Native pause/resume events
+    manager.pause();
+    assert.equal(manager.getSnapshot().status, 'paused');
+    assert.ok(calls.some((c) => c.fn === 'pause'));
+    manager.resume();
+    assert.equal(manager.getSnapshot().status, 'playing');
+    assert.ok(calls.some((c) => c.fn === 'resume'));
+
+    // Done event completes cleanly
+    dispatch('vitecareTtsEvent', { type: 'done' });
+    assert.equal(ended, true);
+    assert.equal(manager.getSnapshot().status, 'idle');
+
+    // Error event reports genuine failure
+    manager.play('Check fever.', { id: 'msg-3', onError: (msg) => { errored = msg; } });
+    dispatch('vitecareTtsEvent', { type: 'error', error: 'Android TTS engine failed.' });
+    assert.equal(errored, 'Android TTS engine failed.');
+    assert.equal(manager.getSnapshot().status, 'idle');
+
+    // Unavailable native bridge reports unsupported when browser speechSynthesis is absent
+    nativeAvailable = false;
+    assert.equal(manager.isSupported(), false);
+  } finally {
+    (globalThis as { window?: unknown }).window = prevWindow;
+  }
+});
+
+test('requestDeviceLocation handles Android native success and explicit error codes without fake coordinates', async () => {
+  const prevWindow = (globalThis as { window?: unknown }).window;
+  const listeners = new Map<string, Set<(ev: CustomEvent) => void>>();
+  let nextEvent: Record<string, unknown> = {};
+
+  try {
+    (globalThis as { window?: unknown }).window = {
+      addEventListener: (type: string, cb: (ev: CustomEvent) => void) => {
+        if (!listeners.has(type)) listeners.set(type, new Set());
+        listeners.get(type)!.add(cb);
+      },
+      removeEventListener: (type: string, cb: (ev: CustomEvent) => void) => {
+        listeners.get(type)?.delete(cb);
+      },
+      VitecareNative: {
+        getCurrentLocation: () => {
+          queueMicrotask(() => {
+            const ev = { type: 'vitecareLocationResult', detail: nextEvent } as CustomEvent;
+            for (const fn of listeners.get('vitecareLocationResult') || []) fn(ev);
+          });
+        },
+      },
+    };
+
+    nextEvent = { ok: true, lat: 5.5544, lng: 5.7932, accuracy: 18, provider: 'gps' };
+    const okRes = await requestDeviceLocation(500);
+    assert.equal(okRes.ok, true);
+    if (okRes.ok) {
+      assert.equal(okRes.lat, 5.5544);
+      assert.equal(okRes.lng, 5.7932);
+      assert.equal(okRes.provider, 'gps');
+    }
+
+    nextEvent = { ok: false, code: 'PERMISSION_DENIED', message: 'Location denied' };
+    const denied = await requestDeviceLocation(500);
+    assert.equal(denied.ok, false);
+    if (!denied.ok) {
+      assert.equal(denied.code, 'PERMISSION_DENIED');
+      assert.equal(denied.canOpenAppSettings, false);
+    }
+
+    nextEvent = { ok: false, code: 'PERMANENTLY_DENIED', message: 'Enable in App Settings' };
+    const permDenied = await requestDeviceLocation(500);
+    assert.equal(permDenied.ok, false);
+    if (!permDenied.ok) {
+      assert.equal(permDenied.code, 'PERMANENTLY_DENIED');
+      assert.equal(permDenied.canOpenAppSettings, true);
+    }
+
+    nextEvent = { ok: false, code: 'GPS_DISABLED', message: 'Turn on GPS' };
+    const gpsOff = await requestDeviceLocation(500);
+    assert.equal(gpsOff.ok, false);
+    if (!gpsOff.ok) {
+      assert.equal(gpsOff.code, 'GPS_DISABLED');
+      assert.equal(gpsOff.canOpenLocationSettings, true);
+    }
+
+    nextEvent = { ok: false, code: 'TIMEOUT', message: 'Timed out' };
+    const timeoutRes = await requestDeviceLocation(500);
+    assert.equal(timeoutRes.ok, false);
+    if (!timeoutRes.ok) {
+      assert.equal(timeoutRes.code, 'TIMEOUT');
+      assert.equal('lat' in timeoutRes, false);
+    }
+  } finally {
+    (globalThis as { window?: unknown }).window = prevWindow;
+  }
+});
+
+test('analyzeDraftCorrection handles spelling, grammar, informal English, Nigerian English, and protects medical details', () => {
+  // 1. Exact user example
+  const exact = analyzeDraftCorrection('I have headech since yestaday.');
+  assert.ok(exact);
+  assert.equal(exact.originalText, 'I have headech since yestaday.');
+  assert.equal(exact.correctedText, 'I have had a headache since yesterday.');
+
+  // 2. Multiple spelling, contraction & grammar fixes preserving meaning and severity
+  const multi = analyzeDraftCorrection('i dont feel well, my stomch is painfull and i have fevr');
+  assert.ok(multi);
+  assert.equal(multi.correctedText, "I don't feel well, my stomach is painful and I have a fever");
+
+  const earache = analyzeDraftCorrection('I have earache since yestaday.');
+  assert.ok(earache);
+  assert.equal(earache.correctedText, 'I have had an earache since yesterday.');
+
+  const severe = analyzeDraftCorrection('I have severe headache since yesterday.');
+  assert.ok(severe);
+  assert.equal(severe.correctedText, 'I have had a severe headache since yesterday.');
+
+  // 3. Nigerian English / Pidgin expressions preserved cleanly
+  const pidginTypo = analyzeDraftCorrection('Abeg my pikin body dey hot since yestaday');
+  assert.ok(pidginTypo);
+  assert.equal(pidginTypo.correctedText, 'Abeg my pikin body dey hot since yesterday');
+
+  assert.equal(analyzeDraftCorrection('My belle dey run well well since morning'), null);
+  assert.equal(analyzeDraftCorrection('No wahala, I sabi the pharmacy near Orerokpe'), null);
+  assert.equal(analyzeDraftCorrection('I have catarrh and my chest dey pain me'), null);
+
+  // 4. Properly written sentences & informal greetings are NOT unnecessarily rewritten
+  assert.equal(analyzeDraftCorrection('I have had a mild headache since yesterday.'), null);
+  assert.equal(analyzeDraftCorrection('Please explain my lab results from 2 days ago.'), null);
+  assert.equal(analyzeDraftCorrection('Hi'), null);
+  assert.equal(analyzeDraftCorrection('thanks'), null);
+  assert.equal(analyzeDraftCorrection('ok'), null);
+
+  // 5. Medication names, dosages, units, vitals, and durations are NEVER modified
+  assert.equal(
+    analyzeDraftCorrection('I took 500mg paracetamol and 10 mL of cough syrup for 3 days, temp 38.5°C, BP 120/80 mmHg'),
+    null
+  );
+  const drugWithTypo = analyzeDraftCorrection('I took ampiclox 500mg and flagyl yestaday');
+  assert.ok(drugWithTypo);
+  assert.equal(drugWithTypo.correctedText, 'I took ampiclox 500mg and flagyl yesterday');
+
+  // 6. Accidental duplicate words removed; "ill" in sickness context kept untouched
+  const dup = analyzeDraftCorrection('I went to the the hospitel');
+  assert.ok(dup);
+  assert.equal(dup.correctedText, 'I went to the hospital');
+  assert.equal(analyzeDraftCorrection('I feel very ill today'), null);
+});
+
+
 

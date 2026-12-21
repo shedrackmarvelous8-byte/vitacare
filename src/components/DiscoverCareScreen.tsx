@@ -21,6 +21,11 @@ import type {
 import { CARE_FACILITIES } from '../data/seedData';
 import { filterCareFacilities } from '../utils/healthLogic';
 import { vitecareApi } from '../services/apiClient';
+import {
+  openNativeAppSettings,
+  openNativeLocationSettings,
+  requestDeviceLocation,
+} from '../services/nativeDevice';
 
 interface DiscoverCareScreenProps {
   isAuthenticated: boolean;
@@ -35,7 +40,7 @@ const CATEGORY_TABS: Array<{
   { id: 'all', label: 'All Nearby', icon: MapPin },
   { id: 'hospital', label: 'Hospitals', icon: Hospital },
   { id: 'clinic', label: 'Clinics', icon: Stethoscope },
-  { id: 'pharmacy', label: 'Pharmacies', icon: Pill },
+  { id: 'pharmacy', label: 'Pharmacies / Chemists', icon: Pill },
   { id: 'lab', label: 'Diagnostic Labs', icon: FlaskConical },
 ];
 
@@ -46,12 +51,13 @@ export function DiscoverCareScreen({
   const [category, setCategory] = useState<FacilityCategory>('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [walkInOnly, setWalkInOnly] = useState(false);
-  const [facilities] = useState<CareFacility[]>(CARE_FACILITIES);
+  const [facilities, setFacilities] = useState<CareFacility[]>(CARE_FACILITIES);
   const [selectedFacility, setSelectedFacility] = useState<CareFacility>(CARE_FACILITIES[0]);
   const [statusMessage, setStatusMessage] = useState(
     'Showing Vitecare local care directory. Use Check Live Nearby Care with consent to personalize results.'
   );
   const [locating, setLocating] = useState(false);
+  const [locationRecoveryAction, setLocationRecoveryAction] = useState<'none' | 'app_settings' | 'location_settings'>('none');
 
   // WHO Global Health Observatory indicators
   const [whoTopic, setWhoTopic] = useState('malaria');
@@ -97,7 +103,8 @@ export function DiscoverCareScreen({
     setNhsGuide(res.data.guide);
   };
 
-  const handleUseLocation = () => {
+  const handleUseLocation = async () => {
+    setLocationRecoveryAction('none');
     if (!isAuthenticated) {
       setStatusMessage('Sign in to request location-aware care lookup.');
       return;
@@ -108,35 +115,37 @@ export function DiscoverCareScreen({
       );
       return;
     }
-    if (!navigator.geolocation) {
-      setStatusMessage('Browser geolocation is unavailable on this device.');
+
+    setLocating(true);
+    setStatusMessage('Requesting your device GPS location...');
+    const loc = await requestDeviceLocation(15_000);
+    if (!loc.ok) {
+      setLocating(false);
+      setStatusMessage(loc.message);
+      if (loc.canOpenAppSettings) setLocationRecoveryAction('app_settings');
+      else if (loc.canOpenLocationSettings) setLocationRecoveryAction('location_settings');
       return;
     }
 
-    setLocating(true);
-    navigator.geolocation.getCurrentPosition(
-      async (pos) => {
-        const res = await vitecareApi.getNearbyCare({
-          lat: pos.coords.latitude,
-          lng: pos.coords.longitude,
-          category,
-        });
-        setLocating(false);
-        if (!res.ok) {
-          const errRes = res as { ok: false; error: string };
-          setStatusMessage(errRes.error);
-          return;
-        }
-        setStatusMessage(res.data.message);
-        if (res.data.whoIndicators.length > 0) {
-          setWhoIndicators(res.data.whoIndicators);
-        }
-      },
-      () => {
-        setLocating(false);
-        setStatusMessage('Location permission was declined in the browser.');
-      }
-    );
+    const res = await vitecareApi.getNearbyCare({
+      lat: loc.lat,
+      lng: loc.lng,
+      category,
+    });
+    setLocating(false);
+    if (!res.ok) {
+      const errRes = res as { ok: false; error: string };
+      setStatusMessage(errRes.error);
+      return;
+    }
+    if (Array.isArray(res.data.facilities)) {
+      setFacilities(res.data.facilities);
+      if (res.data.facilities[0]) setSelectedFacility(res.data.facilities[0]);
+    }
+    setStatusMessage(res.data.message);
+    if (res.data.whoIndicators.length > 0) {
+      setWhoIndicators(res.data.whoIndicators);
+    }
   };
 
   const filtered = filterCareFacilities(facilities, category, searchQuery, walkInOnly);
@@ -166,8 +175,26 @@ export function DiscoverCareScreen({
         </button>
       </div>
 
-      <div className="rounded-2xl bg-[#F7EEDC] border border-[#EFE1DA] px-4 py-3">
+      <div className="rounded-2xl bg-[#F7EEDC] border border-[#EFE1DA] px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
         <p className="text-[14px] text-[#5C4B47]">{statusMessage}</p>
+        {locationRecoveryAction === 'app_settings' && (
+          <button
+            type="button"
+            onClick={() => openNativeAppSettings()}
+            className="min-h-[38px] px-3.5 rounded-xl bg-[#C44736] text-white text-[13px] font-semibold shrink-0"
+          >
+            Open App Settings
+          </button>
+        )}
+        {locationRecoveryAction === 'location_settings' && (
+          <button
+            type="button"
+            onClick={() => openNativeLocationSettings()}
+            className="min-h-[38px] px-3.5 rounded-xl bg-[#C44736] text-white text-[13px] font-semibold shrink-0"
+          >
+            Enable GPS Settings
+          </button>
+        )}
       </div>
 
       <div className="rounded-3xl bg-[#FFF9F6] border border-[#EFE1DA] p-4 sm:p-5 space-y-4">
