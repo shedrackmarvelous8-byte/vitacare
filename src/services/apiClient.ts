@@ -38,10 +38,16 @@ import type {
   CareFacility,
 } from '../types/vitecare';
 import {
+  getConnectionStatus,
   getNativeBridge,
   isNativeCapacitorRuntime,
+  isServerRecentlyConfirmed,
+  markBrowserOffline,
+  markServerHealthy,
+  markServerUnreachable,
+  markServerWaking,
   resolveApiUrl,
-  updateConnectionStatus,
+  shouldArmWakingBanner,
 } from '../config/api';
 import type { SafeOfflineSyncOp } from './offlineSync';
 
@@ -94,9 +100,30 @@ function waitMs(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+type HealthPingResult =
+  | {
+      ok: true;
+      data: { ok: boolean; service: string; database: string; timestamp: string };
+    }
+  | {
+      ok: false;
+      status: number;
+      error: string;
+      offline?: boolean;
+      code?: string;
+      retryAfterSeconds?: number;
+      email?: string;
+    };
+
+let inFlightHealthPing: Promise<HealthPingResult> | null = null;
+
 async function apiFetch<T>(
   path: string,
-  options: RequestInit & { timeoutMs?: number; retryOnColdStart?: boolean } = {}
+  options: RequestInit & {
+    timeoutMs?: number;
+    retryOnColdStart?: boolean;
+    canIndicateWaking?: boolean;
+  } = {}
 ): Promise<
   | { ok: true; data: T }
   | {
@@ -113,7 +140,7 @@ async function apiFetch<T>(
 
   if (isBrowserOffline()) {
     const msg = 'You appear to be offline. Reconnect to sync with Vitecare.';
-    updateConnectionStatus({ online: false, wakingServer: false, serverReachable: false, lastError: msg });
+    markBrowserOffline(msg);
     return { ok: false, status: 0, offline: true, error: msg };
   }
 
@@ -122,7 +149,13 @@ async function apiFetch<T>(
     options.retryOnColdStart !== false && (method === 'GET' || method === 'HEAD');
   const maxAttempts = canRetry ? 2 : 1;
   const defaultTimeout = isNativeCapacitorRuntime() ? 45_000 : 35_000;
-  const { timeoutMs = defaultTimeout, signal: callerSignal, retryOnColdStart: _retry, ...fetchOptions } = options;
+  const {
+    timeoutMs = defaultTimeout,
+    signal: callerSignal,
+    retryOnColdStart: _retry,
+    canIndicateWaking = false,
+    ...fetchOptions
+  } = options;
 
   const targetUrl = resolveApiUrl(path);
   const headers = new Headers(fetchOptions.headers || {});
@@ -141,9 +174,13 @@ async function apiFetch<T>(
       controller.abort();
     }, timeoutMs);
 
-    const wakingTimer = setTimeout(() => {
-      updateConnectionStatus({ online: true, wakingServer: true });
-    }, 2_500);
+    const wakingTimer = shouldArmWakingBanner({ canIndicateWaking })
+      ? setTimeout(() => {
+          if (shouldArmWakingBanner({ canIndicateWaking })) {
+            markServerWaking();
+          }
+        }, 3_000)
+      : null;
 
     const onCallerAbort = () => controller.abort();
     if (callerSignal) {
@@ -169,19 +206,24 @@ async function apiFetch<T>(
         email?: string;
       } & T;
 
-      const isTransientGateway = response.status === 502 || response.status === 503 || response.status === 504;
-      if (isTransientGateway && attempt < maxAttempts && !callerSignal?.aborted) {
-        updateConnectionStatus({ online: true, wakingServer: true, serverReachable: false });
+      // Render cold-start gateway errors come back as non-JSON 502/503/504 from the proxy;
+      // Express JSON error responses (even 503/504 from upstream Gemini/NHS) prove the server itself is awake.
+      const isColdGatewayError =
+        !isJson && (response.status === 502 || response.status === 503 || response.status === 504);
+
+      if (isColdGatewayError && attempt < maxAttempts && !callerSignal?.aborted) {
+        if (canIndicateWaking || !isServerRecentlyConfirmed()) {
+          markServerWaking();
+        }
         await waitMs(1_200);
         continue;
       }
 
       if (!response.ok || json.ok === false) {
-        // Invalid/expired native token cleanup on 401
-        if (response.status === 401 && path !== '/api/auth/login' && path !== '/api/auth/session') {
-          updateConnectionStatus({ online: true, wakingServer: false, serverReachable: true });
+        if (!isColdGatewayError) {
+          markServerHealthy();
         } else {
-          updateConnectionStatus({ online: true, wakingServer: false, serverReachable: true });
+          markServerUnreachable(`Server temporarily unreachable (${response.status})`);
         }
         return {
           ok: false,
@@ -195,16 +237,11 @@ async function apiFetch<T>(
         };
       }
 
-      updateConnectionStatus({
-        online: true,
-        wakingServer: false,
-        serverReachable: true,
-        lastError: null,
-      });
+      markServerHealthy();
 
       return { ok: true, data: json };
     } catch (err) {
-      if (callerSignal?.aborted) {
+      if (callerSignal?.aborted && !didTimeout) {
         return {
           ok: false,
           status: 0,
@@ -213,7 +250,9 @@ async function apiFetch<T>(
       }
 
       if (attempt < maxAttempts && !didTimeout && !isBrowserOffline()) {
-        updateConnectionStatus({ online: true, wakingServer: true, serverReachable: false });
+        if (canIndicateWaking || !isServerRecentlyConfirmed()) {
+          markServerWaking();
+        }
         await waitMs(1_200);
         continue;
       }
@@ -222,17 +261,16 @@ async function apiFetch<T>(
       const errorMsg = offlineNow
         ? 'You appear to be offline. Reconnect to sync with Vitecare.'
         : didTimeout
-          ? 'Vitecare server is taking longer than expected (possibly waking up). Tap Retry to try again.'
+          ? 'Vitecare request took longer than expected. Please tap Retry to try again.'
           : err instanceof Error
             ? err.message
             : 'Unable to reach the Vitecare server.';
 
-      updateConnectionStatus({
-        online: !offlineNow,
-        wakingServer: false,
-        serverReachable: false,
-        lastError: errorMsg,
-      });
+      if (offlineNow) {
+        markBrowserOffline(errorMsg);
+      } else if (canIndicateWaking || !isServerRecentlyConfirmed()) {
+        markServerUnreachable(errorMsg, false);
+      }
 
       return {
         ok: false,
@@ -242,7 +280,7 @@ async function apiFetch<T>(
       };
     } finally {
       clearTimeout(timer);
-      clearTimeout(wakingTimer);
+      if (wakingTimer) clearTimeout(wakingTimer);
       if (callerSignal) {
         callerSignal.removeEventListener('abort', onCallerAbort);
       }
@@ -359,7 +397,9 @@ export const vitecareApi = {
   },
 
   getSession() {
-    return apiFetch<{ authenticated: boolean; user: ServerUserPayload | null }>('/api/auth/session');
+    return apiFetch<{ authenticated: boolean; user: ServerUserPayload | null }>('/api/auth/session', {
+      canIndicateWaking: true,
+    });
   },
 
   getMe() {
@@ -613,6 +653,256 @@ export const vitecareApi = {
     });
   },
 
+  async streamMessage(
+    conversationId: string,
+    payload: {
+      content: string;
+      category: string;
+      attachments?: AssistantAttachment[];
+      usePersonalHealthContext?: boolean;
+      clientMessageId?: string;
+    },
+    handlers: {
+      onMeta?: (meta: {
+        userMessage?: AssistantMessage;
+        intent?: string;
+        urgencyLevel?: AssistantMessage['urgencyLevel'];
+        messageType?: AssistantMessage['messageType'];
+      }) => void;
+      onDelta?: (deltaText: string) => void;
+    } = {}
+  ): Promise<
+    | {
+        ok: true;
+        data: {
+          title: string;
+          assessmentId?: string;
+          deduplicated?: boolean;
+          personalContextUsed?: boolean;
+          usedContextLabels?: string[];
+          retrievalNotes?: string[];
+          messages: AssistantMessage[];
+        };
+      }
+    | {
+        ok: false;
+        status: number;
+        error: string;
+        offline?: boolean;
+      }
+  > {
+    ensureNativeSessionTokenRestored();
+
+    if (isBrowserOffline()) {
+      const msg = 'You appear to be offline. Reconnect to sync with Vitecare.';
+      markBrowserOffline(msg);
+      return { ok: false, status: 0, offline: true, error: msg };
+    }
+
+    const controller = new AbortController();
+    let didTimeout = false;
+    const timer = setTimeout(() => {
+      didTimeout = true;
+      controller.abort();
+    }, 45_000);
+
+    const headers = new Headers({
+      'Content-Type': 'application/json',
+      Accept: 'text/event-stream, application/json',
+    });
+    if (inMemorySessionToken) {
+      headers.set('Authorization', `Bearer ${inMemorySessionToken}`);
+    }
+
+    try {
+      const response = await fetch(
+        resolveApiUrl(`/api/assistant/conversations/${encodeURIComponent(conversationId)}/messages/stream`),
+        {
+          method: 'POST',
+          headers,
+          body: JSON.stringify(payload),
+          credentials: 'include',
+          signal: controller.signal,
+        }
+      );
+
+      const contentType = response.headers.get('content-type') || '';
+
+      // Graceful fallback to standard POST /messages if proxy/server returns JSON or 404
+      if (response.status === 404 || contentType.includes('application/json')) {
+        if (response.status === 404) {
+          return vitecareApi.sendMessage(conversationId, payload);
+        }
+        const json = (await response.json().catch(() => ({}))) as {
+          ok?: boolean;
+          error?: string;
+          title?: string;
+          assessmentId?: string;
+          deduplicated?: boolean;
+          personalContextUsed?: boolean;
+          usedContextLabels?: string[];
+          retrievalNotes?: string[];
+          messages?: AssistantMessage[];
+        };
+        markServerHealthy();
+        if (!response.ok || json.ok === false) {
+          return {
+            ok: false,
+            status: response.status,
+            error: json.error || `Request failed (${response.status})`,
+          };
+        }
+        return {
+          ok: true,
+          data: {
+            title: json.title || 'Conversation',
+            assessmentId: json.assessmentId,
+            deduplicated: json.deduplicated,
+            personalContextUsed: json.personalContextUsed,
+            usedContextLabels: json.usedContextLabels,
+            retrievalNotes: json.retrievalNotes,
+            messages: json.messages || [],
+          },
+        };
+      }
+
+      if (!response.ok || !response.body) {
+        return vitecareApi.sendMessage(conversationId, payload);
+      }
+
+      markServerHealthy();
+
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let sseBuffer = '';
+      let finalPayload: {
+        title: string;
+        assessmentId?: string;
+        deduplicated?: boolean;
+        personalContextUsed?: boolean;
+        usedContextLabels?: string[];
+        retrievalNotes?: string[];
+        messages: AssistantMessage[];
+      } | null = null;
+      let streamError: { status: number; error: string } | null = null;
+
+      const processEventBlock = (rawBlock: string) => {
+        const lines = rawBlock.split(/\r?\n/);
+        let eventName = 'message';
+        const dataLines: string[] = [];
+        for (const line of lines) {
+          if (line.startsWith('event:')) {
+            eventName = line.slice(6).trim();
+          } else if (line.startsWith('data:')) {
+            dataLines.push(line.slice(5).trimStart());
+          }
+        }
+        if (dataLines.length === 0) return;
+        const dataStr = dataLines.join('\n');
+        let parsed: Record<string, unknown>;
+        try {
+          parsed = JSON.parse(dataStr) as Record<string, unknown>;
+        } catch {
+          return;
+        }
+
+        if (eventName === 'start') {
+          handlers.onMeta?.({
+            userMessage: parsed.userMessage as AssistantMessage | undefined,
+            intent: typeof parsed.intent === 'string' ? parsed.intent : undefined,
+            urgencyLevel: parsed.urgencyLevel as AssistantMessage['urgencyLevel'],
+            messageType: parsed.messageType as AssistantMessage['messageType'],
+          });
+        } else if (eventName === 'delta') {
+          const text = typeof parsed.text === 'string' ? parsed.text : '';
+          if (text) handlers.onDelta?.(text);
+        } else if (eventName === 'complete') {
+          finalPayload = {
+            title: String(parsed.title || 'Conversation'),
+            assessmentId:
+              typeof parsed.assessmentId === 'string' ? parsed.assessmentId : undefined,
+            deduplicated: Boolean(parsed.deduplicated),
+            personalContextUsed:
+              typeof parsed.personalContextUsed === 'boolean'
+                ? parsed.personalContextUsed
+                : undefined,
+            usedContextLabels: Array.isArray(parsed.usedContextLabels)
+              ? (parsed.usedContextLabels as string[])
+              : undefined,
+            retrievalNotes: Array.isArray(parsed.retrievalNotes)
+              ? (parsed.retrievalNotes as string[])
+              : undefined,
+            messages: Array.isArray(parsed.messages)
+              ? (parsed.messages as AssistantMessage[])
+              : [],
+          };
+        } else if (eventName === 'error') {
+          streamError = {
+            status: typeof parsed.status === 'number' ? parsed.status : 502,
+            error:
+              typeof parsed.error === 'string'
+                ? parsed.error
+                : 'Vitecare AI could not complete your request.',
+          };
+        }
+      };
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        sseBuffer += decoder.decode(value, { stream: true });
+        let separatorIndex = sseBuffer.search(/\r?\n\r?\n/);
+        while (separatorIndex !== -1) {
+          const match = sseBuffer.match(/\r?\n\r?\n/);
+          const sepLen = match ? match[0].length : 2;
+          const block = sseBuffer.slice(0, separatorIndex);
+          sseBuffer = sseBuffer.slice(separatorIndex + sepLen);
+          if (block.trim()) processEventBlock(block);
+          separatorIndex = sseBuffer.search(/\r?\n\r?\n/);
+        }
+      }
+      if (sseBuffer.trim()) {
+        processEventBlock(sseBuffer);
+      }
+
+      if (streamError) {
+        return {
+          ok: false,
+          status: (streamError as { status: number; error: string }).status,
+          error: (streamError as { status: number; error: string }).error,
+        };
+      }
+      if (!finalPayload) {
+        return {
+          ok: false,
+          status: 502,
+          error: 'Vitecare AI stream ended unexpectedly. Please tap Retry.',
+        };
+      }
+      return { ok: true, data: finalPayload };
+    } catch (err) {
+      const offlineNow = isBrowserOffline();
+      const errorMsg = offlineNow
+        ? 'You appear to be offline. Reconnect to sync with Vitecare.'
+        : didTimeout
+          ? 'Vitecare AI took too long to respond. Please tap Retry to try again.'
+          : err instanceof Error
+            ? err.message
+            : 'Unable to reach the Vitecare server.';
+      if (offlineNow) {
+        markBrowserOffline(errorMsg);
+      }
+      return {
+        ok: false,
+        status: didTimeout ? 504 : 0,
+        offline: offlineNow,
+        error: errorMsg,
+      };
+    } finally {
+      clearTimeout(timer);
+    }
+  },
+
   getDocuments() {
     return apiFetch<{
       cloudinaryConfigured: boolean;
@@ -850,11 +1140,43 @@ export const vitecareApi = {
     });
   },
 
-  pingHealth() {
-    return apiFetch<{ ok: boolean; service: string; database: string; timestamp: string }>(
-      '/api/healthz',
-      { timeoutMs: isNativeCapacitorRuntime() ? 45_000 : 30_000 }
-    );
+  pingHealth(options?: { force?: boolean }): Promise<HealthPingResult> {
+    const status = getConnectionStatus();
+    const recentlyConfirmed =
+      !options?.force &&
+      isServerRecentlyConfirmed(Date.now()) &&
+      status.lastHealthyAt !== null &&
+      Date.now() - status.lastHealthyAt < 15_000;
+
+    if (recentlyConfirmed) {
+      return Promise.resolve({
+        ok: true,
+        data: {
+          ok: true,
+          service: 'vitecare-backend',
+          database: 'postgresql',
+          timestamp: new Date().toISOString(),
+        },
+      });
+    }
+
+    if (inFlightHealthPing) {
+      return inFlightHealthPing;
+    }
+
+    inFlightHealthPing = apiFetch<{
+      ok: boolean;
+      service: string;
+      database: string;
+      timestamp: string;
+    }>('/api/healthz', {
+      timeoutMs: isNativeCapacitorRuntime() ? 45_000 : 30_000,
+      canIndicateWaking: true,
+    }).finally(() => {
+      inFlightHealthPing = null;
+    });
+
+    return inFlightHealthPing;
   },
 
   replayOfflineSyncOp(op: SafeOfflineSyncOp) {

@@ -25,10 +25,20 @@ import { CARE_FACILITIES } from '../data/seedData';
 import type { CareFacility } from '../types/vitecare';
 import {
   PRODUCTION_API_ORIGIN,
+  RECENT_HEALTH_WINDOW_MS,
   getApiBaseUrl,
+  getConnectionStatus,
   isNativeCapacitorRuntime,
+  isServerRecentlyConfirmed,
+  markBrowserOffline,
+  markServerHealthy,
+  markServerUnreachable,
+  markServerWaking,
+  resetConnectionStatusForTests,
   resolveApiUrl,
+  shouldArmWakingBanner,
 } from '../config/api';
+import { vitecareApi } from '../services/apiClient';
 import {
   clearSafeOfflineSyncQueue,
   enqueueSafeOfflineSyncOp,
@@ -512,3 +522,138 @@ test('Safe offline sync queue merges idempotent updates and flushes when connect
     (globalThis as { window?: unknown }).window = prevWindow;
   }
 });
+
+test('Connection status manager suppresses false waking banners after healthy confirmation', () => {
+  const prevWindow = (globalThis as { window?: unknown }).window;
+  const events: Array<{ phase: string; wakingServer: boolean }> = [];
+  try {
+    (globalThis as { window?: unknown }).window = {
+      dispatchEvent: (ev: CustomEvent) => {
+        if (ev?.type === 'vitecare:connection') events.push(ev.detail);
+        return true;
+      },
+    };
+
+    const t0 = 1_700_000_000_000;
+    resetConnectionStatusForTests({
+      online: true,
+      wakingServer: false,
+      serverReachable: true,
+      phase: 'unknown',
+      lastHealthyAt: null,
+      lastError: null,
+    });
+
+    // Normal API requests (canIndicateWaking omitted/false) must never arm waking banner
+    assert.equal(shouldArmWakingBanner({ canIndicateWaking: false, nowMs: t0 }), false);
+    assert.equal(shouldArmWakingBanner({ nowMs: t0 }), false);
+
+    // Before first healthy check, startup/health probe may arm waking banner
+    assert.equal(shouldArmWakingBanner({ canIndicateWaking: true, nowMs: t0 }), true);
+
+    // Setting waking moves phase to waking; healthy clears waking immediately
+    markServerWaking();
+    assert.equal(getConnectionStatus().phase, 'waking');
+    assert.equal(getConnectionStatus().wakingServer, true);
+
+    markServerHealthy(t0);
+    const healthy = getConnectionStatus();
+    assert.equal(healthy.phase, 'connected');
+    assert.equal(healthy.wakingServer, false);
+    assert.equal(healthy.serverReachable, true);
+    assert.equal(healthy.lastHealthyAt, t0);
+    assert.equal(isServerRecentlyConfirmed(t0 + 10_000), true);
+    assert.equal(shouldArmWakingBanner({ canIndicateWaking: true, nowMs: t0 + 10_000 }), false);
+
+    // After recent-health window expires, probe may arm waking again
+    assert.equal(
+      isServerRecentlyConfirmed(t0 + RECENT_HEALTH_WINDOW_MS + 1),
+      false
+    );
+    assert.equal(
+      shouldArmWakingBanner({ canIndicateWaking: true, nowMs: t0 + RECENT_HEALTH_WINDOW_MS + 1 }),
+      true
+    );
+
+    // Offline and unreachable states clear waking banner cleanly
+    markBrowserOffline('Offline test');
+    assert.equal(getConnectionStatus().phase, 'offline');
+    assert.equal(getConnectionStatus().online, false);
+    assert.equal(getConnectionStatus().wakingServer, false);
+
+    markServerUnreachable('Server down');
+    assert.equal(getConnectionStatus().phase, 'unknown');
+    assert.equal(getConnectionStatus().serverReachable, false);
+    assert.equal(getConnectionStatus().wakingServer, false);
+    assert.ok(events.length >= 4);
+  } finally {
+    resetConnectionStatusForTests();
+    (globalThis as { window?: unknown }).window = prevWindow;
+  }
+});
+
+test('vitecareApi.pingHealth deduplicates concurrent calls and short-circuits within 15s', async () => {
+  const prevFetch = globalThis.fetch;
+  const prevWindow = (globalThis as { window?: unknown }).window;
+  let fetchCalls = 0;
+
+  try {
+    (globalThis as { window?: unknown }).window = {
+      location: {
+        protocol: 'https:',
+        hostname: 'vitacare-zcob.onrender.com',
+        port: '',
+        origin: 'https://vitacare-zcob.onrender.com',
+      },
+      dispatchEvent: () => true,
+    };
+    resetConnectionStatusForTests({
+      online: true,
+      wakingServer: false,
+      serverReachable: true,
+      phase: 'unknown',
+      lastHealthyAt: null,
+      lastError: null,
+    });
+
+    globalThis.fetch = async () => {
+      fetchCalls += 1;
+      await new Promise((r) => setTimeout(r, 25));
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          service: 'vitecare-backend',
+          database: 'postgresql',
+          timestamp: new Date().toISOString(),
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    };
+
+    // Concurrent calls share a single in-flight request
+    const [r1, r2, r3] = await Promise.all([
+      vitecareApi.pingHealth(),
+      vitecareApi.pingHealth(),
+      vitecareApi.pingHealth(),
+    ]);
+    assert.equal(r1.ok, true);
+    assert.equal(r2.ok, true);
+    assert.equal(r3.ok, true);
+    assert.equal(fetchCalls, 1);
+
+    // Subsequent non-forced call within 15s returns cached healthy result without hitting network
+    const r4 = await vitecareApi.pingHealth();
+    assert.equal(r4.ok, true);
+    assert.equal(fetchCalls, 1);
+
+    // Forced retry bypasses the short-circuit window
+    const r5 = await vitecareApi.pingHealth({ force: true });
+    assert.equal(r5.ok, true);
+    assert.equal(fetchCalls, 2);
+  } finally {
+    globalThis.fetch = prevFetch;
+    resetConnectionStatusForTests();
+    (globalThis as { window?: unknown }).window = prevWindow;
+  }
+});
+

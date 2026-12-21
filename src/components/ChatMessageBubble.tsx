@@ -158,6 +158,8 @@ export function ChatMessageBubble({
   const med = message.medicineInfo;
   const isCopied = copiedId === message.id;
 
+  const isStreaming = message.status === 'streaming';
+
   return (
     <div className="flex justify-start items-start gap-2.5 sm:gap-3">
       <div
@@ -192,8 +194,16 @@ export function ChatMessageBubble({
 
         {/* Natural conversational prose — no giant bordered card */}
         <div className="text-[15px] leading-[1.6] text-[#2A1F1D] space-y-2.5 whitespace-pre-wrap">
-          {message.content.split(/\n{2,}/).map((para, idx) => (
-            <p key={idx}>{para.trim()}</p>
+          {(message.content ? message.content.split(/\n{2,}/) : ['']).map((para, idx, arr) => (
+            <p key={idx}>
+              {para.trim()}
+              {isStreaming && idx === arr.length - 1 && (
+                <span
+                  aria-hidden="true"
+                  className="inline-block w-1.5 h-4 ml-1 align-middle bg-[#C44736]/80 rounded-xs animate-pulse"
+                />
+              )}
+            </p>
           ))}
         </div>
 
@@ -374,7 +384,8 @@ export function ChatMessageBubble({
           </div>
         )}
 
-        {/* Subtle message meta actions */}
+        {/* Subtle message meta actions (hidden while streaming to prevent flicker) */}
+        {!isStreaming && (
         <div className="flex flex-wrap items-center gap-2.5 text-[11px] text-[#8E7C77] pt-0.5">
           <span>{message.timestamp}</span>
 
@@ -463,6 +474,7 @@ export function ChatMessageBubble({
             </span>
           )}
         </div>
+        )}
         {ttsError && (
           <p role="alert" className="text-[11px] text-[#8E2416]">
             {ttsError}

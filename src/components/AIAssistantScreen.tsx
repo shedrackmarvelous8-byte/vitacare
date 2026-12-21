@@ -132,6 +132,14 @@ export function AIAssistantScreen({
     ...failedMessages.filter((fm) => fm.category === (activeThread?.id || 'default')),
   ];
 
+  const lastDisplayedMsg = displayedMessages[displayedMessages.length - 1];
+  const hasStreamingContent = Boolean(
+    lastDisplayedMsg?.role === 'assistant' &&
+      lastDisplayedMsg.status === 'streaming' &&
+      lastDisplayedMsg.content.length > 0
+  );
+  const lastStreamingLength = hasStreamingContent ? lastDisplayedMsg.content.length : 0;
+
   // Consume prefill prompt from Home / other tabs
   useEffect(() => {
     if (prefillPrompt) {
@@ -185,9 +193,9 @@ export function AIAssistantScreen({
 
   useEffect(() => {
     if (nearBottomRef.current || sending) {
-      scrollToBottom('smooth');
+      scrollToBottom(hasStreamingContent ? 'auto' : 'smooth');
     }
-  }, [displayedMessages.length, sending, showCheckInPanel, scrollToBottom]);
+  }, [displayedMessages.length, lastStreamingLength, sending, hasStreamingContent, showCheckInPanel, scrollToBottom]);
 
   // Keep latest messages visible on Android keyboard resize via visualViewport
   useEffect(() => {
@@ -705,8 +713,8 @@ export function AIAssistantScreen({
             />
           )}
 
-          {/* Typing indicator */}
-          {sending && (
+          {/* Typing indicator (clears as soon as the first streamed token appears) */}
+          {sending && !hasStreamingContent && (
             <div className="flex items-center gap-2.5 text-[14px] text-[#6E5D59] pt-1">
               <span className="w-7 h-7 rounded-full bg-[#FBE8E8] text-[#C44736] border border-[#F0D5D1] flex items-center justify-center shrink-0">
                 <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />

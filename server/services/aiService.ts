@@ -521,58 +521,13 @@ function stripJsonCodeFences(raw: string): string {
   return fenced ? fenced[1].trim() : trimmed;
 }
 
-export function parseAssistantResponsePayload(
-  rawText: string,
+function normalizeClinicalMetadata(
+  parsed: Partial<ClinicalTriageOutput>,
+  replyText: string,
   intent: AssistantIntent,
   fallbackCategory: string,
-  aiProvider: string = CHAT_MODEL
-): { ok: true; result: ClinicalTriageOutput } | { ok: false; error: string } {
-  const cleaned = stripJsonCodeFences(rawText);
-  if (!cleaned) {
-    return { ok: false, error: 'Vitecare AI returned an empty response. Please try again.' };
-  }
-
-  let parsed: Partial<ClinicalTriageOutput> | null = null;
-  try {
-    const candidate = JSON.parse(cleaned) as unknown;
-    if (candidate && typeof candidate === 'object' && !Array.isArray(candidate)) {
-      parsed = candidate as Partial<ClinicalTriageOutput>;
-    }
-  } catch {
-    // Graceful fallback: if Gemini returned natural plain prose (e.g., on a sensitive refusal or nuanced answer)
-    // instead of strict JSON, surface that safe prose directly instead of failing with 502.
-    if (!cleaned.startsWith('{') && !cleaned.startsWith('[')) {
-      return {
-        ok: true,
-        result: {
-          reply: cleaned,
-          category:
-            intent === 'reproductive-health'
-              ? 'Reproductive Health'
-              : fallbackCategory || 'General Health',
-          messageType: intent === 'emergency' ? 'emergency' : intent === 'symptom' ? 'symptom-guidance' : 'chat',
-          urgencyLevel:
-            intent === 'emergency'
-              ? 'emergency'
-              : intent === 'greeting'
-                ? 'none'
-                : intent === 'reproductive-health'
-                  ? 'routine-visit'
-                  : 'self-care',
-          followUpQuestions: [],
-          recommendations: [],
-          suggestGuidedCheckIn: false,
-          aiProvider,
-        },
-      };
-    }
-    return { ok: false, error: 'Vitecare AI returned a malformed response. Please retry your message.' };
-  }
-
-  if (!parsed) {
-    return { ok: false, error: 'Vitecare AI returned an unexpected response format. Please retry.' };
-  }
-
+  aiProvider: string
+): ClinicalTriageOutput {
   const validMessageType: AssistantMessageType =
     parsed.messageType === 'chat' ||
     parsed.messageType === 'symptom-guidance' ||
@@ -612,11 +567,6 @@ export function parseAssistantResponsePayload(
       ? parsed.relatedAssetId
       : undefined;
 
-  const replyText = typeof parsed.reply === 'string' && parsed.reply.trim() ? parsed.reply.trim() : '';
-  if (!replyText) {
-    return { ok: false, error: 'Vitecare AI returned an incomplete reply. Please retry your message.' };
-  }
-
   const safetyWarning =
     typeof parsed.safetyWarning === 'string' && parsed.safetyWarning.trim()
       ? parsed.safetyWarning.trim()
@@ -639,24 +589,232 @@ export function parseAssistantResponsePayload(
     (intent === 'general-chat' && validMessageType === 'chat' && validUrgency === 'none');
 
   return {
+    reply: replyText.trim(),
+    category:
+      typeof parsed.category === 'string' && parsed.category.trim()
+        ? parsed.category.trim().slice(0, 80)
+        : intent === 'reproductive-health'
+          ? 'Reproductive Health'
+          : fallbackCategory || 'General Health',
+    messageType: validMessageType,
+    urgencyLevel: validUrgency,
+    followUpQuestions: isCasualChat ? [] : followUpQuestions,
+    safetyWarning: isCasualChat ? undefined : safetyWarning,
+    recommendations: isCasualChat ? [] : recommendations,
+    suggestGuidedCheckIn: isCasualChat ? false : Boolean(parsed.suggestGuidedCheckIn),
+    relatedAssetId: cleanAsset,
+    aiProvider,
+  };
+}
+
+export function parseAssistantResponsePayload(
+  rawText: string,
+  intent: AssistantIntent,
+  fallbackCategory: string,
+  aiProvider: string = CHAT_MODEL
+): { ok: true; result: ClinicalTriageOutput } | { ok: false; error: string } {
+  const cleaned = stripJsonCodeFences(rawText);
+  if (!cleaned) {
+    return { ok: false, error: 'Vitecare AI returned an empty response. Please try again.' };
+  }
+
+  let parsed: Partial<ClinicalTriageOutput> | null = null;
+  try {
+    const candidate = JSON.parse(cleaned) as unknown;
+    if (candidate && typeof candidate === 'object' && !Array.isArray(candidate)) {
+      parsed = candidate as Partial<ClinicalTriageOutput>;
+    }
+  } catch {
+    // Graceful fallback: if Gemini returned natural plain prose instead of strict JSON, surface it directly.
+    if (!cleaned.startsWith('{') && !cleaned.startsWith('[')) {
+      return {
+        ok: true,
+        result: {
+          reply: cleaned,
+          category:
+            intent === 'reproductive-health'
+              ? 'Reproductive Health'
+              : fallbackCategory || 'General Health',
+          messageType: intent === 'emergency' ? 'emergency' : intent === 'symptom' ? 'symptom-guidance' : 'chat',
+          urgencyLevel:
+            intent === 'emergency'
+              ? 'emergency'
+              : intent === 'greeting'
+                ? 'none'
+                : intent === 'reproductive-health'
+                  ? 'routine-visit'
+                  : 'self-care',
+          followUpQuestions: [],
+          recommendations: [],
+          suggestGuidedCheckIn: false,
+          aiProvider,
+        },
+      };
+    }
+    return { ok: false, error: 'Vitecare AI returned a malformed response. Please retry your message.' };
+  }
+
+  if (!parsed) {
+    return { ok: false, error: 'Vitecare AI returned an unexpected response format. Please retry.' };
+  }
+
+  const replyText = typeof parsed.reply === 'string' && parsed.reply.trim() ? parsed.reply.trim() : '';
+  if (!replyText) {
+    return { ok: false, error: 'Vitecare AI returned an incomplete reply. Please retry your message.' };
+  }
+
+  return {
     ok: true,
-    result: {
-      reply: replyText,
-      category:
-        typeof parsed.category === 'string' && parsed.category.trim()
-          ? parsed.category.trim().slice(0, 80)
-          : intent === 'reproductive-health'
-            ? 'Reproductive Health'
-            : fallbackCategory || 'General Health',
-      messageType: validMessageType,
-      urgencyLevel: validUrgency,
-      followUpQuestions: isCasualChat ? [] : followUpQuestions,
-      safetyWarning: isCasualChat ? undefined : safetyWarning,
-      recommendations: isCasualChat ? [] : recommendations,
-      suggestGuidedCheckIn: Boolean(parsed.suggestGuidedCheckIn),
-      relatedAssetId: cleanAsset,
-      aiProvider,
+    result: normalizeClinicalMetadata(parsed, replyText, intent, fallbackCategory, aiProvider),
+  };
+}
+
+export const STREAM_META_MARKER = '<<<VITECARE_META>>>';
+
+export function createStreamMarkerExtractor(
+  onTextChunk: (chunk: string) => void,
+  marker: string = STREAM_META_MARKER
+) {
+  let decidedMode: 'pending' | 'prose' | 'json-fallback' = 'pending';
+  let proseBuffer = '';
+  let seenMarker = false;
+  let metaBuffer = '';
+  let fullJsonFallback = '';
+  let emittedText = '';
+
+  const longestPrefixMatchLen = (text: string, needle: string): number => {
+    const maxLen = Math.min(text.length, needle.length - 1);
+    for (let len = maxLen; len > 0; len--) {
+      if (text.endsWith(needle.slice(0, len))) {
+        return len;
+      }
+    }
+    return 0;
+  };
+
+  const emitVisible = (chunk: string) => {
+    if (!chunk) return;
+    emittedText += chunk;
+    onTextChunk(chunk);
+  };
+
+  const processProse = (incoming: string) => {
+    if (seenMarker) {
+      metaBuffer += incoming;
+      return;
+    }
+    proseBuffer += incoming;
+    const markerIdx = proseBuffer.indexOf(marker);
+    if (markerIdx !== -1) {
+      const before = proseBuffer.slice(0, markerIdx).replace(/\s+$/, '');
+      if (before) emitVisible(before);
+      metaBuffer += proseBuffer.slice(markerIdx + marker.length);
+      proseBuffer = '';
+      seenMarker = true;
+      return;
+    }
+
+    const holdLen = longestPrefixMatchLen(proseBuffer, marker);
+    const flushLen = proseBuffer.length - holdLen;
+    if (flushLen > 0) {
+      emitVisible(proseBuffer.slice(0, flushLen));
+      proseBuffer = proseBuffer.slice(flushLen);
+    }
+  };
+
+  return {
+    push(delta: string) {
+      if (!delta) return;
+      if (decidedMode === 'json-fallback') {
+        fullJsonFallback += delta;
+        return;
+      }
+      if (decidedMode === 'prose') {
+        processProse(delta);
+        return;
+      }
+
+      proseBuffer += delta;
+      const trimmedLeft = proseBuffer.trimStart();
+      if (!trimmedLeft) return;
+
+      if (trimmedLeft.startsWith('{') || trimmedLeft.startsWith('```json')) {
+        decidedMode = 'json-fallback';
+        fullJsonFallback = proseBuffer;
+        proseBuffer = '';
+        return;
+      }
+      // Wait briefly if buffer is just partial backticks like "`" or "``"
+      if (/^`{1,3}[a-z]*$/i.test(trimmedLeft) && trimmedLeft.length < 7) {
+        return;
+      }
+
+      decidedMode = 'prose';
+      const initial = proseBuffer;
+      proseBuffer = '';
+      processProse(initial);
     },
+
+    flush() {
+      if (decidedMode === 'json-fallback') {
+        return {
+          mode: 'json-fallback' as const,
+          visibleText: '',
+          metaRaw: fullJsonFallback.trim(),
+        };
+      }
+      if (!seenMarker && proseBuffer) {
+        const trailing = proseBuffer.replace(/\s+$/, '');
+        if (trailing) emitVisible(trailing);
+        proseBuffer = '';
+      }
+      return {
+        mode: 'prose' as const,
+        visibleText: emittedText.trim(),
+        metaRaw: metaBuffer.trim(),
+      };
+    },
+
+    getEmittedLength() {
+      return emittedText.length;
+    },
+  };
+}
+
+export function parseStreamedAssistantOutput(
+  extracted: { mode: 'prose' | 'json-fallback'; visibleText: string; metaRaw: string },
+  intent: AssistantIntent,
+  fallbackCategory: string,
+  aiProvider: string
+): { ok: true; result: ClinicalTriageOutput } | { ok: false; error: string } {
+  if (extracted.mode === 'json-fallback' || (!extracted.visibleText && extracted.metaRaw)) {
+    return parseAssistantResponsePayload(extracted.metaRaw, intent, fallbackCategory, aiProvider);
+  }
+
+  const visibleReply = extracted.visibleText.trim();
+  if (!visibleReply) {
+    return { ok: false, error: 'Vitecare AI returned an empty response. Please try again.' };
+  }
+
+  let parsedMeta: Partial<ClinicalTriageOutput> = {};
+  if (extracted.metaRaw) {
+    const cleanedMeta = stripJsonCodeFences(extracted.metaRaw);
+    const jsonMatch = cleanedMeta.match(/\{[\s\S]*\}/);
+    if (jsonMatch) {
+      try {
+        const candidate = JSON.parse(jsonMatch[0]) as unknown;
+        if (candidate && typeof candidate === 'object' && !Array.isArray(candidate)) {
+          parsedMeta = candidate as Partial<ClinicalTriageOutput>;
+        }
+      } catch {
+        // Metadata JSON failed to parse; preserve streamed prose and infer safe clinical defaults.
+      }
+    }
+  }
+
+  return {
+    ok: true,
+    result: normalizeClinicalMetadata(parsedMeta, visibleReply, intent, fallbackCategory, aiProvider),
   };
 }
 
@@ -731,39 +889,45 @@ STYLE:
 - Use clean, readable paragraphs without bloated markdown symbols.
 - Never claim to replace an in-person clinical exam or emergency services.`;
 
-export async function runClinicalTriage(
-  params: ClinicalTriageInput
-): Promise<
-  | { ok: true; result: ClinicalTriageOutput }
-  | { ok: false; status: number; error: string; retryable?: boolean }
-> {
-  const ai = getGeminiClient();
-  if (!ai) {
-    return {
-      ok: false,
-      status: 503,
-      error:
-        'Live Vitecare AI is unavailable because GEMINI_API_KEY is not configured on the server.',
-      retryable: false,
-    };
-  }
+const STREAM_SYSTEM_INSTRUCTION = `You are Vitecare, a warm, medically intelligent AI healthcare companion for everyday patients (in Nigeria and globally).
 
+OPEN MEDICAL ADVISORY POLICY:
+- Answer first, explain second, advise third. Never unnecessarily withhold legitimate medical information.
+- Answer the user's actual medical question directly first, naming established medication names, clinical options, uses, documented adult dosage context, side effects, contraindications, and precautions—without blanket refusals on prescriptions, contraception, pregnancy termination, sexual/mental health, or pain care.
+- Never invent medicines, dosages, diagnoses, lab values, URLs, or studies. Only cite OpenFDA, WHO, or NHS sources present in the prompt context. Distinguish general education from individualized prescribing.
+
+BY SITUATION:
+1. GREETINGS/SMALL TALK: 1-2 warm sentences only. messageType="chat", urgencyLevel="none". Omit safetyWarning, recommendations, followUpQuestions, category.
+2. SYMPTOMS/CONDITIONS: Answer main concern first empathetically, note common causes/care and red flags without claiming a definitive diagnosis. Use provided patient context (age, allergies, medications, labs) only when genuinely relevant.
+3. EMERGENCIES: Put urgent action first (call 112/767 in Nigeria or go to nearest ER; do not drive yourself). messageType="emergency", urgencyLevel="emergency". No questionnaires.
+4. MEDICINES/OPENFDA: Name drug/class, uses, OpenFDA warning/interaction/dosage context (note OpenFDA is US regulatory data, not NAFDAC Nigeria), and check patient allergies/meds.
+5. DOCUMENTS/PHOTOS: Summarize readable findings first; never invent values/reference ranges; note image/OCR limitations.
+6. REPRODUCTIVE HEALTH / PREGNANCY TERMINATION: Calm, nonjudgmental. Answer first (mifepristone + misoprostol or misoprostol-alone protocols, MVA), explain second (pregnancy confirmation, gestational dating, ruling out ectopic pregnancy, contraindications like IUD/bleeding disorders, risks of counterfeit pills/herbs), advise third (qualified clinician/accredited clinic + ER red flags: soaking 2+ pads/hr for 2h, severe one-sided pain, shoulder pain, fever, fainting).
+7. NEARBY CARE: Prioritize Verified Partners from the provided facility directory with real details only; mention the Nearby Care tab.
+
+STREAMING OUTPUT FORMAT (CRITICAL):
+- Output ONLY clean, patient-facing prose paragraphs first (no leading JSON, no markdown code blocks).
+- Immediately at the end, add a new line containing ${STREAM_META_MARKER} followed by a compact single-line JSON object:
+  {"messageType":"chat|symptom-guidance|medicine-info|document-explanation|emergency","urgencyLevel":"none|self-care|routine-visit|urgent-care|emergency","category":"optional","followUpQuestions":[],"safetyWarning":"optional","recommendations":[],"suggestGuidedCheckIn":false,"relatedAssetId":"optional"}
+- For casual greetings, omit optional fields and keep arrays empty.`;
+
+function buildPromptAndInputPayload(params: ClinicalTriageInput) {
   const intent = params.intent || 'general-chat';
   const sc = params.selectiveContext;
   const contextSections: string[] = [];
 
   if (intent !== 'greeting') {
-    contextSections.push(`Detected intent: ${intent}`);
+    contextSections.push(`Intent: ${intent}`);
     if (params.category && params.category !== 'General Health') {
-      contextSections.push(`Conversation topic: ${params.category}`);
+      contextSections.push(`Topic: ${params.category}`);
     }
     contextSections.push(
-      `Patient profile: Age ${params.patientContext.age}, Blood type ${params.patientContext.bloodType}.`
+      `Patient: Age ${params.patientContext.age}, Blood type ${params.patientContext.bloodType}.`
     );
 
     if (sc && !sc.enabled) {
       contextSections.push(
-        'Personal health-record sharing is currently turned OFF by the user. Do not assume stored allergies, medications, or records.'
+        'Personal health-record sharing is OFF. Do not assume stored allergies, medications, or records.'
       );
     } else {
       const allergies = sc
@@ -781,10 +945,7 @@ export async function runClinicalTriage(
       const allergyLine =
         allergies.length > 0
           ? allergies
-              .map(
-                (a) =>
-                  `${a.allergen} (${a.severity}${a.reaction ? `, reaction: ${a.reaction}` : ''})`
-              )
+              .map((a) => `${a.allergen} (${a.severity}${a.reaction ? `: ${a.reaction}` : ''})`)
               .join('; ')
           : 'None recorded';
       const medLine =
@@ -792,41 +953,41 @@ export async function runClinicalTriage(
           ? meds
               .map(
                 (m) =>
-                  `${m.name}${m.dosage ? ` ${m.dosage}` : ''}${m.schedule ? ` (${m.schedule})` : ''}${m.active ? '' : ' [past/paused]'}`
+                  `${m.name}${m.dosage ? ` ${m.dosage}` : ''}${m.schedule ? ` (${m.schedule})` : ''}${m.active ? '' : ' [paused]'}`
               )
               .join('; ')
           : 'None recorded';
 
-      contextSections.push(`Known allergies (always check for medication safety): ${allergyLine}.`);
-      contextSections.push(`Current & relevant medications: ${medLine}.`);
+      contextSections.push(`Known allergies: ${allergyLine}.`);
+      contextSections.push(`Medications: ${medLine}.`);
 
       if (sc && sc.relevantHistory.length > 0) {
         contextSections.push(
-          `Relevant medical history:\n${sc.relevantHistory
+          `Relevant history:\n${sc.relevantHistory
             .map((h) => `- [${h.date} · ${h.category}] ${h.title}: ${h.summary}`)
             .join('\n')}`
         );
       }
       if (sc && sc.relevantLabs.length > 0) {
         contextSections.push(
-          `Relevant lab results:\n${sc.relevantLabs
+          `Relevant labs:\n${sc.relevantLabs
             .map(
               (l) =>
-                `- [${l.date}] ${l.testName}: ${l.value} (Ref: ${l.referenceRange || 'Not specified'}, Status: ${l.status})`
+                `- [${l.date}] ${l.testName}: ${l.value} (Ref: ${l.referenceRange || 'N/A'}, ${l.status})`
             )
             .join('\n')}`
         );
       }
       if (sc && sc.relevantDocuments.length > 0) {
         contextSections.push(
-          `Relevant uploaded documents:\n${sc.relevantDocuments
+          `Relevant documents:\n${sc.relevantDocuments
             .map((d) => `- [${d.documentType}] ${d.name}: ${d.summary}`)
             .join('\n')}`
         );
       }
       if (sc && sc.recentAssessments.length > 0) {
         contextSections.push(
-          `Recent prior symptom checks:\n${sc.recentAssessments
+          `Recent symptom checks:\n${sc.recentAssessments
             .map((a) => `- [${a.date} · ${a.urgencyLevel}] ${a.reportedSymptoms}`)
             .join('\n')}`
         );
@@ -834,7 +995,7 @@ export async function runClinicalTriage(
     }
   }
 
-  const windowedHistory = buildSlidingHistoryWindow(params.historyMessages, 12, 6000);
+  const windowedHistory = buildSlidingHistoryWindow(params.historyMessages, 10, 4200);
   const recentTurns = windowedHistory
     .map((m) => `${m.role === 'user' ? 'User' : 'Vitecare'}: ${m.content}`)
     .join('\n');
@@ -843,12 +1004,12 @@ export async function runClinicalTriage(
     ...contextSections,
     params.medicalEvidenceBlock ? `VERIFIED EXTERNAL MEDICAL SOURCES:\n${params.medicalEvidenceBlock}` : '',
     params.retrievalNotes && params.retrievalNotes.length > 0
-      ? `SOURCE RETRIEVAL NOTES:\n${params.retrievalNotes.map((n) => `- ${n}`).join('\n')}`
+      ? `SOURCE NOTES:\n${params.retrievalNotes.map((n) => `- ${n}`).join('\n')}`
       : '',
-    params.attachmentOcrContext ? `ATTACHED DOCUMENT / OCR CONTEXT:\n${params.attachmentOcrContext}` : '',
-    params.facilityContext ? `VERIFIED & LOCAL HEALTHCARE DIRECTORY:\n${params.facilityContext}` : '',
+    params.attachmentOcrContext ? `ATTACHED DOCUMENT / OCR:\n${params.attachmentOcrContext}` : '',
+    params.facilityContext ? `VERIFIED HEALTHCARE DIRECTORY:\n${params.facilityContext}` : '',
     recentTurns ? `Recent conversation:\n${recentTurns}` : '',
-    `Current user message: ${params.userMessage}`,
+    `User message: ${params.userMessage}`,
   ]
     .filter(Boolean)
     .join('\n\n');
@@ -874,8 +1035,202 @@ export async function runClinicalTriage(
         ]
       : promptText;
 
-  const isSensitiveReproductive =
-    intent === 'reproductive-health' || isPregnancyTerminationTopic(params.userMessage);
+  return {
+    intent,
+    inputPayload,
+    isSensitiveReproductive:
+      intent === 'reproductive-health' || isPregnancyTerminationTopic(params.userMessage),
+  };
+}
+
+export async function runClinicalTriageStream(
+  params: ClinicalTriageInput,
+  hooks: {
+    onTextDelta?: (delta: string) => void;
+    onPreliminaryMeta?: (meta: {
+      intent: AssistantIntent;
+      urgencyLevel?: AssistantUrgencyLevel;
+      messageType?: AssistantMessageType;
+    }) => void;
+    signal?: AbortSignal;
+  } = {}
+): Promise<
+  | { ok: true; result: ClinicalTriageOutput }
+  | { ok: false; status: number; error: string; retryable?: boolean }
+> {
+  const ai = getGeminiClient();
+  if (!ai) {
+    return {
+      ok: false,
+      status: 503,
+      error:
+        'Live Vitecare AI is unavailable because GEMINI_API_KEY is not configured on the server.',
+      retryable: false,
+    };
+  }
+
+  const { intent, inputPayload, isSensitiveReproductive } = buildPromptAndInputPayload(params);
+
+  hooks.onPreliminaryMeta?.({
+    intent,
+    urgencyLevel: intent === 'emergency' ? 'emergency' : undefined,
+    messageType:
+      intent === 'emergency'
+        ? 'emergency'
+        : intent === 'symptom'
+          ? 'symptom-guidance'
+          : intent === 'medicine-lookup'
+            ? 'medicine-info'
+            : undefined,
+  });
+
+  const candidateModels = getCandidateModels(CHAT_FALLBACK_MODELS);
+  let lastErr: unknown = null;
+
+  for (let i = 0; i < candidateModels.length; i++) {
+    const modelName = candidateModels[i];
+    const hasNextModel = i < candidateModels.length - 1;
+    const modelThinking = getThinkingLevelForModel(modelName, intent);
+    let emittedAnyVisibleChunk = false;
+
+    try {
+      const extractor = createStreamMarkerExtractor((chunk) => {
+        if (chunk) {
+          emittedAnyVisibleChunk = true;
+          hooks.onTextDelta?.(chunk);
+        }
+      });
+
+      const stream = await ai.interactions.create(
+        {
+          model: modelName,
+          input: inputPayload,
+          system_instruction: STREAM_SYSTEM_INSTRUCTION,
+          generation_config: { thinking_level: modelThinking },
+          stream: true,
+          store: false,
+        },
+        {
+          timeout_ms: CHAT_TIMEOUT_MS,
+          retries: { strategy: 'none' },
+        }
+      );
+
+      let completedFallbackText = '';
+      for await (const event of stream) {
+        if (hooks.signal?.aborted) {
+          return {
+            ok: false,
+            status: 499,
+            error: 'Client disconnected.',
+            retryable: false,
+          };
+        }
+        if (event.event_type === 'step.delta' && event.delta.type === 'text' && event.delta.text) {
+          extractor.push(event.delta.text);
+        } else if (event.event_type === 'interaction.completed') {
+          completedFallbackText = extractInteractionText(event.interaction);
+        }
+      }
+
+      const extracted = extractor.flush();
+      if (!extracted.visibleText && !extracted.metaRaw && completedFallbackText) {
+        const parsedFallback = parseAssistantResponsePayload(
+          completedFallbackText,
+          intent,
+          params.category,
+          modelName
+        );
+        if (parsedFallback.ok) {
+          if (!emittedAnyVisibleChunk) {
+            hooks.onTextDelta?.(parsedFallback.result.reply);
+          }
+          return parsedFallback;
+        }
+      }
+
+      const parsedResult = parseStreamedAssistantOutput(
+        extracted,
+        intent,
+        params.category,
+        modelName
+      );
+      if (parsedResult.ok) {
+        if (extracted.mode === 'json-fallback' && !emittedAnyVisibleChunk) {
+          hooks.onTextDelta?.(parsedResult.result.reply);
+        }
+        return parsedResult;
+      }
+
+      if (isSensitiveReproductive && !emittedAnyVisibleChunk) {
+        const safetyFallback = buildReproductiveHealthSafetyFallback(params.category);
+        hooks.onTextDelta?.(safetyFallback.reply);
+        return { ok: true, result: safetyFallback };
+      }
+
+      const errParsed = parsedResult as { ok: false; error: string };
+      lastErr = new Error(errParsed.error);
+      if (!emittedAnyVisibleChunk && hasNextModel) {
+        continue;
+      }
+      return {
+        ok: false,
+        status: 502,
+        error: errParsed.error,
+        retryable: true,
+      };
+    } catch (err) {
+      lastErr = err;
+      const errMsg = err instanceof Error ? err.message : String(err);
+      console.warn(`[aiService] stream ${modelName} error: ${errMsg.slice(0, 180)}`);
+      if (isDailyQuotaError(err)) {
+        markModelDailyQuotaExhausted(modelName);
+      }
+      if (isSafetyPolicyBlockError(err) && isSensitiveReproductive && !emittedAnyVisibleChunk) {
+        const safetyFallback = buildReproductiveHealthSafetyFallback(params.category);
+        hooks.onTextDelta?.(safetyFallback.reply);
+        return { ok: true, result: safetyFallback };
+      }
+      if (!emittedAnyVisibleChunk && hasNextModel && shouldFallbackToNextModel(err)) {
+        continue;
+      }
+      const classified = classifyGeminiError(lastErr);
+      return {
+        ok: false,
+        status: classified.status,
+        error: classified.error,
+        retryable: classified.retryable,
+      };
+    }
+  }
+
+  const classified = classifyGeminiError(lastErr);
+  return {
+    ok: false,
+    status: classified.status,
+    error: classified.error,
+    retryable: classified.retryable,
+  };
+}
+
+export async function runClinicalTriage(
+  params: ClinicalTriageInput
+): Promise<
+  | { ok: true; result: ClinicalTriageOutput }
+  | { ok: false; status: number; error: string; retryable?: boolean }
+> {
+  const ai = getGeminiClient();
+  if (!ai) {
+    return {
+      ok: false,
+      status: 503,
+      error:
+        'Live Vitecare AI is unavailable because GEMINI_API_KEY is not configured on the server.',
+      retryable: false,
+    };
+  }
+
+  const { intent, inputPayload, isSensitiveReproductive } = buildPromptAndInputPayload(params);
   const candidateModels = getCandidateModels(CHAT_FALLBACK_MODELS);
 
   let lastErr: unknown = null;
@@ -901,8 +1256,6 @@ export async function runClinicalTriage(
             store: false,
           },
           {
-            // Disable SDK's hidden 30s retry loop and enforce a hard request deadline
-            // so rate limits, stalls, or upstream errors never freeze the chat UI.
             timeout_ms: CHAT_TIMEOUT_MS,
             retries: { strategy: 'none' },
           }

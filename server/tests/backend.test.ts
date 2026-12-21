@@ -2023,3 +2023,242 @@ test('CORS middleware enables Capacitor Android & Render origins while blocking 
     await ctx.cleanup();
   }
 });
+
+test('Stream marker extractor handles split markers, pure JSON fallback, and clinical metadata preservation', async () => {
+  const {
+    STREAM_META_MARKER,
+    createStreamMarkerExtractor,
+    parseStreamedAssistantOutput,
+  } = await import('../services/aiService.ts');
+
+  // 1. Marker split across chunk boundaries never leaks marker text into visible prose
+  const emitted: string[] = [];
+  const extractor = createStreamMarkerExtractor((chunk) => emitted.push(chunk));
+  const half = Math.floor(STREAM_META_MARKER.length / 2);
+  extractor.push('Paracetamol reduces fever and pain.\n');
+  extractor.push(STREAM_META_MARKER.slice(0, half));
+  extractor.push(STREAM_META_MARKER.slice(half));
+  extractor.push('\n{"messageType":"medicine-info","urgencyLevel":"self-care","category":"Paracetamol","safetyWarning":"Avoid exceeding 4g/day in adults.","recommendations":["Check combination cold remedies"],"followUpQuestions":[]}');
+  const extracted = extractor.flush();
+
+  const visibleCombined = emitted.join('');
+  assert.ok(!visibleCombined.includes('<<<'));
+  assert.ok(!visibleCombined.includes('VITECARE_META'));
+  assert.equal(extracted.mode, 'prose');
+  assert.equal(extracted.visibleText, 'Paracetamol reduces fever and pain.');
+
+  const parsed = parseStreamedAssistantOutput(
+    extracted,
+    'medicine-lookup',
+    'General Health',
+    'google-gemini:test'
+  );
+  assert.equal(parsed.ok, true);
+  if (parsed.ok) {
+    assert.equal(parsed.result.messageType, 'medicine-info');
+    assert.equal(parsed.result.urgencyLevel, 'self-care');
+    assert.equal(parsed.result.safetyWarning, 'Avoid exceeding 4g/day in adults.');
+    assert.deepEqual(parsed.result.recommendations, ['Check combination cold remedies']);
+  }
+
+  // 2. Greeting strips optional clinical fields
+  const greetChunks: string[] = [];
+  const greetExt = createStreamMarkerExtractor((c) => greetChunks.push(c));
+  greetExt.push(
+    `Hello! How can I help you today?\n${STREAM_META_MARKER}\n{"messageType":"chat","urgencyLevel":"none","safetyWarning":"Should drop","recommendations":["Should drop"]}`
+  );
+  const greetParsed = parseStreamedAssistantOutput(
+    greetExt.flush(),
+    'greeting',
+    'General Health',
+    'google-gemini:test'
+  );
+  assert.equal(greetParsed.ok, true);
+  if (greetParsed.ok) {
+    assert.equal(greetParsed.result.messageType, 'chat');
+    assert.equal(greetParsed.result.urgencyLevel, 'none');
+    assert.equal(greetParsed.result.safetyWarning, undefined);
+    assert.deepEqual(greetParsed.result.recommendations, []);
+  }
+
+  // 3. Pure JSON fallback (if model ignores prose-first format)
+  const jsonChunks: string[] = [];
+  const jsonExt = createStreamMarkerExtractor((c) => jsonChunks.push(c));
+  jsonExt.push('{"reply":"Direct JSON answer.","messageType":"chat","urgencyLevel":"self-care"}');
+  const jsonOut = jsonExt.flush();
+  assert.equal(jsonChunks.length, 0);
+  assert.equal(jsonOut.mode, 'json-fallback');
+  const jsonParsed = parseStreamedAssistantOutput(
+    jsonOut,
+    'symptom',
+    'General Health',
+    'google-gemini:test'
+  );
+  assert.equal(jsonParsed.ok, true);
+  if (jsonParsed.ok) {
+    assert.equal(jsonParsed.result.reply, 'Direct JSON answer.');
+  }
+
+  // 4. Pure prose without marker still returns usable safe output
+  const proseExt = createStreamMarkerExtractor(() => {});
+  proseExt.push('Rest and drink fluids.');
+  const proseParsed = parseStreamedAssistantOutput(
+    proseExt.flush(),
+    'symptom',
+    'Hydration',
+    'google-gemini:test'
+  );
+  assert.equal(proseParsed.ok, true);
+  if (proseParsed.ok) {
+    assert.equal(proseParsed.result.reply, 'Rest and drink fluids.');
+  }
+});
+
+test('Medical API TTL cache caches ok and 404 results, skips 5xx, and respects maxWaitMs budget', async () => {
+  const {
+    clearMedicalApiCacheForTests,
+    lookupOpenFdaDrug,
+    retrieveMedicalEvidence,
+  } = await import('../services/medicalApis.ts');
+
+  const prevFetch = globalThis.fetch;
+  try {
+    clearMedicalApiCacheForTests();
+    let labelCalls = 0;
+
+    globalThis.fetch = async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes('drug/label.json') && url.includes('ibuprofen')) {
+        labelCalls += 1;
+        return new Response(
+          JSON.stringify({
+            results: [
+              {
+                openfda: {
+                  brand_name: ['Advil'],
+                  generic_name: ['IBUPROFEN'],
+                  substance_name: ['IBUPROFEN'],
+                },
+                indications_and_usage: ['Temporary relief of minor aches and pains.'],
+                warnings: ['Stomach bleeding warning.'],
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url.includes('drug/label.json') && url.includes('nonexistentdrugxyz')) {
+        labelCalls += 1;
+        return new Response('{}', { status: 404 });
+      }
+      if (url.includes('drug/label.json') && url.includes('transienterror')) {
+        labelCalls += 1;
+        return new Response('{}', { status: 500 });
+      }
+      if (url.includes('drug/label.json') && url.includes('slowdrug')) {
+        await new Promise((r) => setTimeout(r, 800));
+        return new Response('{}', { status: 404 });
+      }
+      return new Response(JSON.stringify({ results: [] }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    };
+
+    // OK result cached
+    const r1 = await lookupOpenFdaDrug('ibuprofen');
+    const r2 = await lookupOpenFdaDrug('ibuprofen');
+    assert.equal(r1.ok, true);
+    assert.equal(r2.ok, true);
+    assert.equal(labelCalls, 1);
+
+    // 404 definitive miss cached
+    const m1 = await lookupOpenFdaDrug('nonexistentdrugxyz');
+    const m2 = await lookupOpenFdaDrug('nonexistentdrugxyz');
+    assert.equal(m1.ok, false);
+    assert.equal(m2.ok, false);
+    assert.equal(labelCalls, 2);
+
+    // 500 transient failure NOT cached
+    const e1 = await lookupOpenFdaDrug('transienterror');
+    const e2 = await lookupOpenFdaDrug('transienterror');
+    assert.equal(e1.ok, false);
+    assert.equal(e2.ok, false);
+    assert.equal(labelCalls, 4);
+
+    // retrieveMedicalEvidence caps slow external lookup with maxWaitMs
+    const startMs = Date.now();
+    const slowBundle = await retrieveMedicalEvidence({
+      medicationQuery: { rawTerm: 'slowdrug', openFdaTerm: 'slowdrug', mappedFromAlias: false },
+      maxWaitMs: 120,
+    });
+    const elapsedMs = Date.now() - startMs;
+    assert.ok(elapsedMs < 500, `Expected maxWaitMs cap (<500ms), got ${elapsedMs}ms`);
+    assert.equal(slowBundle.medicineInfo, null);
+    assert.ok(slowBundle.retrievalNotes.length >= 1);
+  } finally {
+    clearMedicalApiCacheForTests();
+    globalThis.fetch = prevFetch;
+  }
+});
+
+test('POST /api/assistant/conversations/:id/messages/stream enforces auth and emits honest SSE error when unconfigured', async () => {
+  const ctx = await startTestServer();
+  const prevGeminiKey = process.env.GEMINI_API_KEY;
+  try {
+    // 1. Unauthenticated returns 401
+    const unauth = await fetch(`${ctx.baseUrl}/api/assistant/conversations/conv_fake/messages/stream`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ content: 'Hello' }),
+    });
+    assert.equal(unauth.status, 401);
+
+    const user = await registerUser(ctx.baseUrl, 'stream_u@example.com', 'Stream Tester');
+    const authHeaders = {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${user.sessionToken}`,
+    };
+
+    const convRes = await fetch(`${ctx.baseUrl}/api/assistant/conversations`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ title: 'Stream Test' }),
+    });
+    assert.equal(convRes.status, 201);
+    const convJson = (await convRes.json()) as { conversation: { id: string } };
+    const convId = convJson.conversation.id;
+
+    // 2. When GEMINI_API_KEY is unset, stream returns SSE error event cleanly and saves no orphan messages
+    delete process.env.GEMINI_API_KEY;
+    const streamRes = await fetch(
+      `${ctx.baseUrl}/api/assistant/conversations/${encodeURIComponent(convId)}/messages/stream`,
+      {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ content: 'Hello Vita', clientMessageId: 'cid-stream-1' }),
+      }
+    );
+    assert.equal(streamRes.status, 200);
+    assert.ok(streamRes.headers.get('content-type')?.includes('text/event-stream'));
+    const bodyText = await streamRes.text();
+    assert.ok(bodyText.includes('event: start'));
+    assert.ok(bodyText.includes('event: error'));
+
+    const convsRes = await fetch(`${ctx.baseUrl}/api/assistant/conversations`, {
+      headers: { Authorization: `Bearer ${user.sessionToken}` },
+    });
+    assert.equal(convsRes.status, 200);
+    const convsJson = (await convsRes.json()) as {
+      conversations: Array<{ id: string; messages: Array<{ id: string }> }>;
+    };
+    const foundConv = convsJson.conversations.find((c) => c.id === convId);
+    assert.ok(foundConv, 'Conversation should still exist');
+    assert.equal(foundConv.messages.length, 0, 'No orphan user message should be persisted on AI failure');
+  } finally {
+    if (prevGeminiKey === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = prevGeminiKey;
+    await ctx.cleanup();
+  }
+});
+

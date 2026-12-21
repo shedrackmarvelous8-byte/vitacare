@@ -78,7 +78,7 @@ export interface AssistantMessage {
   aiProvider?: string;
   suggestGuidedCheckIn?: boolean;
   clientMessageId?: string;
-  status?: 'sent' | 'error';
+  status?: 'sent' | 'error' | 'streaming';
   errorText?: string;
 }
 

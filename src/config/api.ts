@@ -1,9 +1,15 @@
 export const PRODUCTION_API_ORIGIN = 'https://vitacare-zcob.onrender.com';
 
+export const RECENT_HEALTH_WINDOW_MS = 5 * 60_000;
+
+export type ConnectionPhase = 'unknown' | 'connected' | 'waking' | 'offline';
+
 export interface VitecareConnectionStatus {
   online: boolean;
   wakingServer: boolean;
   serverReachable: boolean;
+  phase: ConnectionPhase;
+  lastHealthyAt: number | null;
   lastError: string | null;
 }
 
@@ -26,12 +32,19 @@ type CapacitorWindow = Window & {
 
 const LOCAL_LOOPBACK_REGEX = /^https?:\/\/(localhost|127\.0\.0\.1|10\.0\.2\.2)(:\d+)?$/i;
 
-let currentConnectionStatus: VitecareConnectionStatus = {
-  online: typeof navigator === 'undefined' ? true : navigator.onLine !== false,
-  wakingServer: false,
-  serverReachable: true,
-  lastError: null,
-};
+function createInitialConnectionStatus(): VitecareConnectionStatus {
+  const isOnline = typeof navigator === 'undefined' ? true : navigator.onLine !== false;
+  return {
+    online: isOnline,
+    wakingServer: false,
+    serverReachable: isOnline,
+    phase: isOnline ? 'unknown' : 'offline',
+    lastHealthyAt: null,
+    lastError: null,
+  };
+}
+
+let currentConnectionStatus: VitecareConnectionStatus = createInitialConnectionStatus();
 
 function sanitizeOrigin(raw?: string | null): string {
   if (!raw) return '';
@@ -106,6 +119,73 @@ export function getConnectionStatus(): VitecareConnectionStatus {
   return { ...currentConnectionStatus };
 }
 
+export function isServerRecentlyConfirmed(nowMs = Date.now()): boolean {
+  return Boolean(
+    currentConnectionStatus.online &&
+      currentConnectionStatus.serverReachable &&
+      currentConnectionStatus.lastHealthyAt !== null &&
+      nowMs - currentConnectionStatus.lastHealthyAt < RECENT_HEALTH_WINDOW_MS
+  );
+}
+
+export function shouldArmWakingBanner(params: {
+  canIndicateWaking?: boolean;
+  nowMs?: number;
+}): boolean {
+  if (!params.canIndicateWaking) return false;
+  const nowMs = params.nowMs ?? Date.now();
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return false;
+  return !isServerRecentlyConfirmed(nowMs);
+}
+
+export function markServerHealthy(nowMs = Date.now()): void {
+  updateConnectionStatus({
+    online: true,
+    wakingServer: false,
+    serverReachable: true,
+    phase: 'connected',
+    lastHealthyAt: nowMs,
+    lastError: null,
+  });
+}
+
+export function markServerWaking(): void {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+  updateConnectionStatus({
+    online: true,
+    wakingServer: true,
+    phase: 'waking',
+    lastError: null,
+  });
+}
+
+export function markBrowserOffline(errorMsg = 'You appear to be offline. Reconnect to sync with Vitecare.'): void {
+  updateConnectionStatus({
+    online: false,
+    wakingServer: false,
+    serverReachable: false,
+    phase: 'offline',
+    lastError: errorMsg,
+  });
+}
+
+export function markServerUnreachable(errorMsg: string, offlineNow = false): void {
+  updateConnectionStatus({
+    online: !offlineNow,
+    wakingServer: false,
+    serverReachable: false,
+    phase: offlineNow ? 'offline' : 'unknown',
+    lastError: errorMsg,
+  });
+}
+
+export function resetConnectionStatusForTests(initial?: Partial<VitecareConnectionStatus>): void {
+  currentConnectionStatus = {
+    ...createInitialConnectionStatus(),
+    ...initial,
+  };
+}
+
 export function updateConnectionStatus(patch: Partial<VitecareConnectionStatus>): void {
   const next: VitecareConnectionStatus = {
     ...currentConnectionStatus,
@@ -115,6 +195,8 @@ export function updateConnectionStatus(patch: Partial<VitecareConnectionStatus>)
     next.online === currentConnectionStatus.online &&
     next.wakingServer === currentConnectionStatus.wakingServer &&
     next.serverReachable === currentConnectionStatus.serverReachable &&
+    next.phase === currentConnectionStatus.phase &&
+    next.lastHealthyAt === currentConnectionStatus.lastHealthyAt &&
     next.lastError === currentConnectionStatus.lastError
   ) {
     return;

@@ -94,7 +94,8 @@ export function requireAuth(store: VitecareStore) {
       }
 
       const tokenHash = sha256Hex(token);
-      const session = await store.getSessionByTokenHash(tokenHash);
+      const joined = await store.getSessionAndUserByTokenHash(tokenHash);
+      const session = joined?.session ?? null;
 
       if (!session || session.revokedAt || new Date(session.expiresAt).getTime() <= Date.now()) {
         await logSecurityEvent(store, {
@@ -106,7 +107,7 @@ export function requireAuth(store: VitecareStore) {
         return;
       }
 
-      const userRecord = await store.findUserById(session.userId);
+      const userRecord = joined?.user ?? null;
       if (!userRecord || userRecord.status !== 'active') {
         await logSecurityEvent(store, {
           userId: session.userId,

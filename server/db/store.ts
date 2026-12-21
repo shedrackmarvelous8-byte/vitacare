@@ -450,6 +450,9 @@ export interface VitecareStore {
 
   createSession(session: StoredSession): Promise<void>;
   getSessionByTokenHash(tokenHash: string): Promise<StoredSession | null>;
+  getSessionAndUserByTokenHash(
+    tokenHash: string
+  ): Promise<{ session: StoredSession; user: StoredUserRecord } | null>;
   revokeSession(sessionId: string, revokedAt: string): Promise<void>;
   revokeAllUserSessions(userId: string, revokedAt: string): Promise<void>;
 
@@ -1549,6 +1552,14 @@ class SnapshotStore implements VitecareStore {
     return this.data.sessions.find((s) => s.tokenHash === tokenHash) || null;
   }
 
+  async getSessionAndUserByTokenHash(tokenHash: string) {
+    const session = await this.getSessionByTokenHash(tokenHash);
+    if (!session) return null;
+    const user = await this.findUserById(session.userId);
+    if (!user) return null;
+    return { session, user };
+  }
+
   async revokeSession(sessionId: string, revokedAt: string) {
     const s = this.data.sessions.find((item) => item.id === sessionId);
     if (s) {
@@ -2583,18 +2594,34 @@ class PostgresStore implements VitecareStore {
   private pool: Pool;
   private initialized = false;
   private initPromise: Promise<void> | null = null;
+  private settingsCache: { value: SystemSettingsPayload; expiresAt: number } | null = null;
 
   constructor() {
-    this.pool = process.env.DATABASE_URL?.trim()
-      ? new Pool({ connectionString: process.env.DATABASE_URL.trim(), max: 10 })
-      : new Pool({
+    const poolConfig = process.env.DATABASE_URL?.trim()
+      ? {
+          connectionString: process.env.DATABASE_URL.trim(),
+          max: 15,
+          idleTimeoutMillis: 30_000,
+          connectionTimeoutMillis: 5_000,
+          keepAlive: true,
+          keepAliveInitialDelayMillis: 10_000,
+        }
+      : {
           host: process.env.PGHOST?.trim(),
           port: Number(process.env.PGPORT || 5432),
           database: process.env.PGDATABASE?.trim(),
           user: process.env.PGUSER?.trim(),
           password: process.env.PGPASSWORD?.trim(),
-          max: 10,
-        });
+          max: 15,
+          idleTimeoutMillis: 30_000,
+          connectionTimeoutMillis: 5_000,
+          keepAlive: true,
+          keepAliveInitialDelayMillis: 10_000,
+        };
+    this.pool = new Pool(poolConfig);
+    this.pool.on('error', (err) => {
+      console.warn('[pg.Pool] idle client error:', err.message);
+    });
   }
 
   private async ensureSchema(): Promise<void> {
@@ -3060,6 +3087,36 @@ class PostgresStore implements VitecareStore {
       userAgent: r.user_agent ? String(r.user_agent) : null,
       createdAt: new Date(String(r.created_at)).toISOString(),
     };
+  }
+
+  async getSessionAndUserByTokenHash(tokenHash: string) {
+    await this.ensureSchema();
+    const res = await this.pool.query(
+      `SELECT
+         s.id AS s_id, s.user_id AS s_user_id, s.token_hash AS s_token_hash,
+         s.expires_at AS s_expires_at, s.revoked_at AS s_revoked_at,
+         s.ip_address AS s_ip_address, s.user_agent AS s_user_agent, s.created_at AS s_created_at,
+         u.*
+       FROM sessions s
+       JOIN users u ON u.id = s.user_id
+       WHERE s.token_hash = $1
+       LIMIT 1`,
+      [tokenHash]
+    );
+    const r = res.rows[0];
+    if (!r) return null;
+    const session: StoredSession = {
+      id: String(r.s_id),
+      userId: String(r.s_user_id),
+      tokenHash: String(r.s_token_hash),
+      expiresAt: new Date(String(r.s_expires_at)).toISOString(),
+      revokedAt: r.s_revoked_at ? new Date(String(r.s_revoked_at)).toISOString() : null,
+      ipAddress: r.s_ip_address ? String(r.s_ip_address) : null,
+      userAgent: r.s_user_agent ? String(r.s_user_agent) : null,
+      createdAt: new Date(String(r.s_created_at)).toISOString(),
+    };
+    const user = this.mapUser({ ...r, id: r.s_user_id, created_at: r.created_at });
+    return { session, user };
   }
 
   async revokeSession(sessionId: string, revokedAt: string) {
@@ -4537,14 +4594,20 @@ class PostgresStore implements VitecareStore {
   }
 
   async getSystemSettings(): Promise<SystemSettingsPayload> {
+    if (this.settingsCache && this.settingsCache.expiresAt > Date.now()) {
+      return { ...this.settingsCache.value };
+    }
     await this.ensureSchema();
     const res = await this.pool.query(`SELECT value_json FROM system_settings WHERE key = 'platform_config' LIMIT 1`);
     const raw = res.rows[0]?.value_json as Partial<SystemSettingsPayload> | undefined;
-    return { ...DEFAULT_SYSTEM_SETTINGS, ...(raw || {}) };
+    const settings = { ...DEFAULT_SYSTEM_SETTINGS, ...(raw || {}) };
+    this.settingsCache = { value: settings, expiresAt: Date.now() + 30_000 };
+    return { ...settings };
   }
 
   async updateSystemSettings(patch: Partial<SystemSettingsPayload>, updatedBy: string) {
     await this.ensureSchema();
+    this.settingsCache = null;
     const current = await this.getSystemSettings();
     const merged = mergeDefined(current, patch);
     await this.pool.query(
@@ -4556,7 +4619,8 @@ class PostgresStore implements VitecareStore {
          updated_at = EXCLUDED.updated_at`,
       [JSON.stringify(merged), updatedBy]
     );
-    return merged;
+    this.settingsCache = { value: merged, expiresAt: Date.now() + 30_000 };
+    return { ...merged };
   }
 
   private mapFacilityRow(r: Record<string, unknown>): StoredHealthcareFacility {

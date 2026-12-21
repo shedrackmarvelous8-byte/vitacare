@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type {
   AdminUserProfile,
   AllergyRecord,
@@ -48,6 +48,7 @@ import { ErrorBoundary } from './components/ErrorBoundary';
 import {
   getConnectionStatus,
   getNativeBridge,
+  markBrowserOffline,
   updateConnectionStatus,
   type VitecareConnectionStatus,
 } from './config/api';
@@ -176,6 +177,8 @@ export default function App() {
   );
   const [assistantPrefill, setAssistantPrefill] = useState<string | undefined>(undefined);
   const [globalError, setGlobalError] = useState('');
+  const syncInFlightRef = useRef<Promise<void> | null>(null);
+  const lastAuthHydrateAtRef = useRef<number>(0);
 
   const isAuthenticated = state.profile.accountMode === 'signed-in';
 
@@ -274,6 +277,7 @@ export default function App() {
     } else {
       setActiveThreadId('');
     }
+    lastAuthHydrateAtRef.current = Date.now();
     return true;
   }, []);
 
@@ -286,29 +290,45 @@ export default function App() {
     return () => window.removeEventListener('popstate', onPopState);
   }, []);
 
-  const syncPendingAndRefresh = useCallback(async () => {
-    const health = await vitecareApi.pingHealth();
-    if (!health.ok) return;
+  const syncPendingAndRefresh = useCallback(
+    async (options?: { forcePing?: boolean }) => {
+      if (syncInFlightRef.current && !options?.forcePing) {
+        return syncInFlightRef.current;
+      }
 
-    if (getPendingOfflineSyncCount() > 0) {
-      await flushSafeOfflineSyncQueue((op) => vitecareApi.replayOfflineSyncOp(op));
-      setPendingSyncCount(getPendingOfflineSyncCount());
-    }
+      const task = (async () => {
+        const health = await vitecareApi.pingHealth({ force: Boolean(options?.forcePing) });
+        if (!health.ok) return;
 
-    const signedIn = await hydrateAuthenticatedSession();
-    if (!signedIn) {
-      await refreshPublicPlatformData();
-    }
-  }, [hydrateAuthenticatedSession, refreshPublicPlatformData]);
+        if (getPendingOfflineSyncCount() > 0) {
+          await flushSafeOfflineSyncQueue((op) => vitecareApi.replayOfflineSyncOp(op));
+          setPendingSyncCount(getPendingOfflineSyncCount());
+        }
+
+        const signedIn = await hydrateAuthenticatedSession();
+        if (!signedIn) {
+          await refreshPublicPlatformData();
+        }
+      })().finally(() => {
+        if (syncInFlightRef.current === task) {
+          syncInFlightRef.current = null;
+        }
+      });
+
+      syncInFlightRef.current = task;
+      return task;
+    },
+    [hydrateAuthenticatedSession, refreshPublicPlatformData]
+  );
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
     const onOnline = () => {
-      updateConnectionStatus({ online: true });
-      void syncPendingAndRefresh();
+      updateConnectionStatus({ online: true, lastError: null });
+      void syncPendingAndRefresh({ forcePing: true });
     };
     const onOffline = () => {
-      updateConnectionStatus({ online: false, wakingServer: false, serverReachable: false });
+      markBrowserOffline();
       setBooting(false);
     };
     const onConnChange = (event: Event) => {
@@ -321,7 +341,8 @@ export default function App() {
     };
     const onNativeReady = () => {
       const restored = ensureNativeSessionTokenRestored();
-      if (restored && navigator.onLine !== false) {
+      const recentlyHydrated = Date.now() - lastAuthHydrateAtRef.current < 15_000;
+      if (restored && navigator.onLine !== false && !recentlyHydrated) {
         void syncPendingAndRefresh();
       }
     };
@@ -590,39 +611,167 @@ export default function App() {
     usePersonalHealthContext?: boolean,
     clientMessageId?: string
   ): Promise<{ ok: true } | { ok: false; error: string }> => {
-    const res = await vitecareApi.sendMessage(threadId, {
+    const opKey = clientMessageId || `cm-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    const tempUserId = `temp-user-${opKey}`;
+    const tempAssistantId = `temp-assistant-${opKey}`;
+    const nowLabel = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    const tempUserMsg = {
+      id: tempUserId,
+      role: 'user' as const,
+      timestamp: nowLabel,
       content,
       category,
-      attachments,
-      usePersonalHealthContext,
-      clientMessageId,
-    });
-    if (!res.ok) {
-      const errRes = res as { ok: false; error: string };
-      return { ok: false, error: errRes.error };
-    }
-    const taggedMessages = res.data.messages.map((msg) =>
-      msg.role === 'assistant' && res.data.usedContextLabels?.length
-        ? { ...msg, usedContextLabels: res.data.usedContextLabels }
-        : msg
-    );
+      attachments: attachments.length > 0 ? attachments : undefined,
+      clientMessageId: opKey,
+      status: 'sent' as const,
+    };
+
+    // Show user's message immediately without waiting for network or AI completion.
     setState((prev) => ({
       ...prev,
       conversations: prev.conversations.map((thread) =>
         thread.id === threadId
           ? {
               ...thread,
-              title: res.data.title || thread.title,
               updatedAt: 'Just now',
-              messages: [
-                ...thread.messages,
-                ...taggedMessages.filter(
-                  (nm) => !thread.messages.some((existing) => existing.id === nm.id)
-                ),
-              ],
+              messages: thread.messages.some((m) => m.id === tempUserId || (m.role === 'user' && m.clientMessageId === opKey))
+                ? thread.messages
+                : [...thread.messages, tempUserMsg],
             }
           : thread
       ),
+    }));
+
+    const res = await vitecareApi.streamMessage(
+      threadId,
+      {
+        content,
+        category,
+        attachments,
+        usePersonalHealthContext,
+        clientMessageId: opKey,
+      },
+      {
+        onMeta: (meta) => {
+          if (meta.urgencyLevel === 'emergency' || meta.messageType === 'emergency') {
+            setState((prev) => ({
+              ...prev,
+              conversations: prev.conversations.map((thread) => {
+                if (thread.id !== threadId) return thread;
+                const exists = thread.messages.some((m) => m.id === tempAssistantId);
+                if (exists) {
+                  return {
+                    ...thread,
+                    messages: thread.messages.map((m) =>
+                      m.id === tempAssistantId
+                        ? {
+                            ...m,
+                            urgencyLevel: meta.urgencyLevel ?? m.urgencyLevel,
+                            messageType: meta.messageType ?? m.messageType,
+                          }
+                        : m
+                    ),
+                  };
+                }
+                return {
+                  ...thread,
+                  messages: [
+                    ...thread.messages,
+                    {
+                      id: tempAssistantId,
+                      role: 'assistant' as const,
+                      timestamp: nowLabel,
+                      content: '',
+                      category,
+                      urgencyLevel: meta.urgencyLevel,
+                      messageType: meta.messageType,
+                      status: 'streaming' as const,
+                    },
+                  ],
+                };
+              }),
+            }));
+          }
+        },
+        onDelta: (deltaText) => {
+          if (!deltaText) return;
+          setState((prev) => ({
+            ...prev,
+            conversations: prev.conversations.map((thread) => {
+              if (thread.id !== threadId) return thread;
+              const hasPlaceholder = thread.messages.some((m) => m.id === tempAssistantId);
+              if (hasPlaceholder) {
+                return {
+                  ...thread,
+                  messages: thread.messages.map((m) =>
+                    m.id === tempAssistantId
+                      ? { ...m, content: `${m.content}${deltaText}`, status: 'streaming' as const }
+                      : m
+                  ),
+                };
+              }
+              return {
+                ...thread,
+                messages: [
+                  ...thread.messages,
+                  {
+                    id: tempAssistantId,
+                    role: 'assistant' as const,
+                    timestamp: nowLabel,
+                    content: deltaText,
+                    category,
+                    status: 'streaming' as const,
+                  },
+                ],
+              };
+            }),
+          }));
+        },
+      }
+    );
+
+    if (!res.ok) {
+      const errRes = res as { ok: false; error: string };
+      setState((prev) => ({
+        ...prev,
+        conversations: prev.conversations.map((thread) =>
+          thread.id === threadId
+            ? {
+                ...thread,
+                messages: thread.messages.filter(
+                  (m) => m.id !== tempUserId && m.id !== tempAssistantId
+                ),
+              }
+            : thread
+        ),
+      }));
+      return { ok: false, error: errRes.error };
+    }
+
+    const taggedMessages = res.data.messages.map((msg) =>
+      msg.role === 'assistant' && res.data.usedContextLabels?.length
+        ? { ...msg, usedContextLabels: res.data.usedContextLabels, status: 'sent' as const }
+        : { ...msg, status: 'sent' as const }
+    );
+    setState((prev) => ({
+      ...prev,
+      conversations: prev.conversations.map((thread) => {
+        if (thread.id !== threadId) return thread;
+        const cleaned = thread.messages.filter(
+          (m) => m.id !== tempUserId && m.id !== tempAssistantId
+        );
+        return {
+          ...thread,
+          title: res.data.title || thread.title,
+          updatedAt: 'Just now',
+          messages: [
+            ...cleaned,
+            ...taggedMessages.filter(
+              (nm) => !cleaned.some((existing) => existing.id === nm.id)
+            ),
+          ],
+        };
+      }),
     }));
     void refreshTimelineIfSignedIn().catch(() => {
       // Non-blocking background refresh
@@ -1203,7 +1352,7 @@ export default function App() {
         <WelcomeOnboarding
           profile={state.profile}
           isOffline={!connectionStatus.online || (!connectionStatus.serverReachable && !connectionStatus.wakingServer)}
-          onRetryConnection={() => void syncPendingAndRefresh()}
+          onRetryConnection={() => void syncPendingAndRefresh({ forcePing: true })}
           onCompleteGuest={(updatedProfile) =>
             setState((prev) => ({ ...prev, profile: updatedProfile }))
           }
@@ -1229,7 +1378,7 @@ export default function App() {
       isOffline={!connectionStatus.online || (!connectionStatus.serverReachable && !connectionStatus.wakingServer)}
       isWakingServer={connectionStatus.wakingServer}
       pendingSyncCount={pendingSyncCount}
-      onRetryConnection={() => void syncPendingAndRefresh()}
+      onRetryConnection={() => void syncPendingAndRefresh({ forcePing: true })}
     >
       {globalError && (
         <div

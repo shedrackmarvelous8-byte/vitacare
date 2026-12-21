@@ -82,14 +82,57 @@ function formatOpenFdaDosageForms(label?: {
   return [];
 }
 
+const MEDICAL_API_CACHE_TTL_MS = 10 * 60_000;
+const MEDICAL_API_CACHE_MAX_ENTRIES = 200;
+
+type MedicalCacheEntry<T> = { value: T; expiresAt: number };
+const medicalApiCache = new Map<string, MedicalCacheEntry<unknown>>();
+
+function getCachedMedicalResult<T>(key: string): T | null {
+  const entry = medicalApiCache.get(key);
+  if (!entry) return null;
+  if (entry.expiresAt <= Date.now()) {
+    medicalApiCache.delete(key);
+    return null;
+  }
+  return entry.value as T;
+}
+
+function setCachedMedicalResult<T>(key: string, value: T): void {
+  if (medicalApiCache.size >= MEDICAL_API_CACHE_MAX_ENTRIES && !medicalApiCache.has(key)) {
+    const oldestKey = medicalApiCache.keys().next().value;
+    if (oldestKey !== undefined) {
+      medicalApiCache.delete(oldestKey);
+    }
+  }
+  medicalApiCache.set(key, {
+    value,
+    expiresAt: Date.now() + MEDICAL_API_CACHE_TTL_MS,
+  });
+}
+
+export function clearMedicalApiCacheForTests(): void {
+  medicalApiCache.clear();
+}
+
 export async function lookupOpenFdaDrug(
-  rawQuery: string
+  rawQuery: string,
+  options?: { timeoutMs?: number }
 ): Promise<{ ok: true; data: OpenFdaDrugReport } | { ok: false; status: number; error: string }> {
   const query = sanitizeSearchTerm(rawQuery);
   if (!query || query.length < 2) {
     return { ok: false, status: 400, error: 'Please enter a valid medication or ingredient name.' };
   }
 
+  const cacheKey = `openfda:${query.toLowerCase()}`;
+  const cached = getCachedMedicalResult<
+    { ok: true; data: OpenFdaDrugReport } | { ok: false; status: number; error: string }
+  >(cacheKey);
+  if (cached) {
+    return cached;
+  }
+
+  const timeoutMs = options?.timeoutMs ?? 6500;
   const apiKey = process.env.OPENFDA_API_KEY?.trim();
   const keyParam = apiKey ? `&api_key=${encodeURIComponent(apiKey)}` : '';
   const encodedQuery = encodeURIComponent(
@@ -99,19 +142,19 @@ export async function lookupOpenFdaDrug(
   try {
     const [labelResp, recallResp, eventResp] = await Promise.all([
       fetch(`https://api.fda.gov/drug/label.json?search=${encodedQuery}&limit=1${keyParam}`, {
-        signal: AbortSignal.timeout(6500),
+        signal: AbortSignal.timeout(timeoutMs),
       }),
       fetch(
         `https://api.fda.gov/drug/enforcement.json?search=${encodeURIComponent(
           `product_description:"${query}"`
         )}&limit=1${keyParam}`,
-        { signal: AbortSignal.timeout(6500) }
+        { signal: AbortSignal.timeout(timeoutMs) }
       ),
       fetch(
         `https://api.fda.gov/drug/event.json?search=${encodeURIComponent(
           `patient.drug.medicinalproduct:"${query}"`
         )}&count=patient.reaction.reactionmeddrapt.exact&limit=5${keyParam}`,
-        { signal: AbortSignal.timeout(6500) }
+        { signal: AbortSignal.timeout(timeoutMs) }
       ),
     ]);
 
@@ -157,11 +200,13 @@ export async function lookupOpenFdaDrug(
 
     const item = labelJson.results?.[0];
     if (!item && (eventJson.results?.length || 0) === 0) {
-      return {
-        ok: false,
+      const notFound = {
+        ok: false as const,
         status: 404,
         error: `No OpenFDA medication record found matching "${query}".`,
       };
+      setCachedMedicalResult(cacheKey, notFound);
+      return notFound;
     }
 
     const activeIngredients = (
@@ -175,8 +220,8 @@ export async function lookupOpenFdaDrug(
       ? `https://dailymed.nlm.nih.gov/dailymed/drugInfo.cfm?setid=${encodeURIComponent(splId)}`
       : `https://open.fda.gov/apis/drug/label/`;
 
-    return {
-      ok: true,
+    const successResult = {
+      ok: true as const,
       data: {
         query,
         brandNames: item?.openfda?.brand_name?.slice(0, 5) || [],
@@ -214,9 +259,11 @@ export async function lookupOpenFdaDrug(
         sourceUrl,
         regulatoryNote:
           'Data comes from the US OpenFDA database (not NAFDAC Nigeria). Brand names, strengths, approvals, and recalls can differ in Nigeria and other countries. Always confirm with a licensed pharmacist or doctor.',
-        source: 'openfda',
+        source: 'openfda' as const,
       },
     };
+    setCachedMedicalResult(cacheKey, successResult);
+    return successResult;
   } catch (err) {
     return {
       ok: false,
@@ -227,16 +274,26 @@ export async function lookupOpenFdaDrug(
 }
 
 export async function fetchWhoIndicators(
-  rawTopic?: string
+  rawTopic?: string,
+  options?: { timeoutMs?: number }
 ): Promise<{ ok: true; indicators: WhoIndicatorItem[] } | { ok: false; status: number; error: string }> {
   const topic = sanitizeSearchTerm(rawTopic || '');
+  const cacheKey = `who:${topic.toLowerCase()}`;
+  const cached = getCachedMedicalResult<
+    { ok: true; indicators: WhoIndicatorItem[] } | { ok: false; status: number; error: string }
+  >(cacheKey);
+  if (cached) {
+    return cached;
+  }
+
+  const timeoutMs = options?.timeoutMs ?? 5500;
   const filterParam = topic
     ? `&$filter=contains(tolower(IndicatorName),tolower('${topic.replace(/'/g, '')}'))`
     : '';
   const url = `https://ghoapi.azureedge.net/api/Indicator?$top=6${filterParam}`;
 
   try {
-    const resp = await fetch(url, { signal: AbortSignal.timeout(5500) });
+    const resp = await fetch(url, { signal: AbortSignal.timeout(timeoutMs) });
     if (!resp.ok) {
       return { ok: false, status: 502, error: `WHO GHO API returned HTTP ${resp.status}.` };
     }
@@ -255,7 +312,9 @@ export async function fetchWhoIndicators(
         )}`,
       }));
 
-    return { ok: true, indicators };
+    const result = { ok: true as const, indicators };
+    setCachedMedicalResult(cacheKey, result);
+    return result;
   } catch (err) {
     return {
       ok: false,
@@ -266,7 +325,8 @@ export async function fetchWhoIndicators(
 }
 
 export async function fetchNhsCondition(
-  rawSlug: string
+  rawSlug: string,
+  options?: { timeoutMs?: number }
 ): Promise<
   | { ok: true; guide: NhsConditionGuide }
   | { ok: false; status: number; configured: boolean; error: string }
@@ -282,6 +342,16 @@ export async function fetchNhsCondition(
   }
 
   const slug = sanitizeSlug(rawSlug) || 'fever-in-adults';
+  const cacheKey = `nhs:${slug}`;
+  const cached = getCachedMedicalResult<
+    | { ok: true; guide: NhsConditionGuide }
+    | { ok: false; status: number; configured: boolean; error: string }
+  >(cacheKey);
+  if (cached) {
+    return cached;
+  }
+
+  const timeoutMs = options?.timeoutMs ?? 5500;
   try {
     const resp = await fetch(
       `https://int.api.service.nhs.uk/nhs-website-content/conditions/${encodeURIComponent(slug)}`,
@@ -290,17 +360,21 @@ export async function fetchNhsCondition(
           apikey: apiKey,
           Accept: 'application/json',
         },
-        signal: AbortSignal.timeout(5500),
+        signal: AbortSignal.timeout(timeoutMs),
       }
     );
 
     if (!resp.ok) {
-      return {
-        ok: false,
+      const errResult = {
+        ok: false as const,
         status: resp.status === 401 || resp.status === 403 ? 401 : resp.status === 404 ? 404 : 502,
         configured: true,
         error: `NHS API returned HTTP ${resp.status} for "${slug}".`,
       };
+      if (resp.status === 404) {
+        setCachedMedicalResult(cacheKey, errResult);
+      }
+      return errResult;
     }
 
     const json = (await resp.json()) as {
@@ -318,17 +392,19 @@ export async function fetchNhsCondition(
         text: String(s.description || s.text || '').replace(/<[^>]+>/g, ' ').trim().slice(0, 500),
       }));
 
-    return {
-      ok: true,
+    const successResult = {
+      ok: true as const,
       guide: {
         slug,
         title: String(json.name || slug),
         summary: String(json.description || '').slice(0, 500),
         url: String(json.url || `https://www.nhs.uk/conditions/${slug}/`),
         sections,
-        source: 'nhs',
+        source: 'nhs' as const,
       },
     };
+    setCachedMedicalResult(cacheKey, successResult);
+    return successResult;
   } catch (err) {
     return {
       ok: false,
@@ -343,18 +419,20 @@ export async function retrieveMedicalEvidence(params: {
   medicationQuery?: { rawTerm: string; openFdaTerm: string; mappedFromAlias: boolean } | null;
   nhsSlug?: string | null;
   whoTopic?: string | null;
+  maxWaitMs?: number;
 }): Promise<MedicalEvidenceBundle> {
   const sources: RetrievedSourceRef[] = [];
   const retrievalNotes: string[] = [];
   const promptBlocks: string[] = [];
   let medicineInfo: OpenFdaDrugReport | null = null;
+  const maxWaitMs = params.maxWaitMs ?? 2400;
 
   const tasks: Promise<void>[] = [];
 
   if (params.medicationQuery) {
     const mq = params.medicationQuery;
     tasks.push(
-      lookupOpenFdaDrug(mq.openFdaTerm).then((res) => {
+      lookupOpenFdaDrug(mq.openFdaTerm, { timeoutMs: maxWaitMs }).then((res) => {
         if (res.ok) {
           medicineInfo = res.data;
           const displayName = mq.mappedFromAlias
@@ -393,7 +471,7 @@ export async function retrieveMedicalEvidence(params: {
   if (params.nhsSlug) {
     const slug = params.nhsSlug;
     tasks.push(
-      fetchNhsCondition(slug).then((res) => {
+      fetchNhsCondition(slug, { timeoutMs: maxWaitMs }).then((res) => {
         if (res.ok) {
           sources.push({
             source: 'nhs',
@@ -424,7 +502,7 @@ export async function retrieveMedicalEvidence(params: {
   if (params.whoTopic) {
     const topic = params.whoTopic;
     tasks.push(
-      fetchWhoIndicators(topic).then((res) => {
+      fetchWhoIndicators(topic, { timeoutMs: maxWaitMs }).then((res) => {
         if (res.ok && res.indicators.length > 0) {
           const first = res.indicators[0];
           sources.push({
@@ -447,7 +525,25 @@ export async function retrieveMedicalEvidence(params: {
     );
   }
 
-  await Promise.all(tasks);
+  if (tasks.length > 0) {
+    let budgetTimer: ReturnType<typeof setTimeout> | null = null;
+    let budgetExceeded = false;
+    await Promise.race([
+      Promise.all(tasks),
+      new Promise<void>((resolve) => {
+        budgetTimer = setTimeout(() => {
+          budgetExceeded = true;
+          resolve();
+        }, maxWaitMs + 150);
+      }),
+    ]);
+    if (budgetTimer) clearTimeout(budgetTimer);
+    if (budgetExceeded) {
+      retrievalNotes.push(
+        `External medical source lookup exceeded ${maxWaitMs}ms budget and continued without blocking chat.`
+      );
+    }
+  }
 
   return {
     sources,

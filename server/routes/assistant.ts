@@ -5,19 +5,24 @@ import { requireAuth } from '../middleware/auth.ts';
 import { createRateLimiter } from '../middleware/rateLimit.ts';
 import {
   runClinicalTriage,
+  runClinicalTriageStream,
   transcribeAudioBuffer,
   SUPPORTED_AUDIO_MIME_TYPES,
+  type ClinicalTriageOutput,
   type MultimodalAttachmentPart,
 } from '../services/aiService.ts';
-import { retrieveMedicalEvidence } from '../services/medicalApis.ts';
-import { discoverNearbyCareFacilities } from '../services/careDiscoveryService.ts';
+import { retrieveMedicalEvidence, type MedicalEvidenceBundle } from '../services/medicalApis.ts';
 import {
   classifyUserIntent,
   extractMedicationQuery,
   mapNhsSlug,
   mapWhoTopic,
+  type AssistantIntent,
 } from '../utils/assistantIntent.ts';
-import { selectRelevantHealthContext } from '../utils/healthContextSelector.ts';
+import {
+  selectRelevantHealthContext,
+  type SelectiveHealthContextResult,
+} from '../utils/healthContextSelector.ts';
 import { newId } from '../utils/crypto.ts';
 import { logSecurityEvent } from '../utils/audit.ts';
 
@@ -31,6 +36,28 @@ function asyncRoute(
 
 const MAX_AUDIO_BYTES = 10 * 1024 * 1024; // 10 MB decoded
 const MAX_CHAT_INLINE_DOC_BYTES = 3 * 1024 * 1024; // 3 MB per multimodal chat file
+const CHAT_EVIDENCE_BUDGET_MS = 2200;
+
+interface CompletedTurnPayload {
+  ok: true;
+  title: string;
+  assessmentId?: string;
+  deduplicated?: boolean;
+  personalContextUsed: boolean;
+  usedContextLabels: string[];
+  sources: MedicalEvidenceBundle['sources'];
+  retrievalNotes: string[];
+  messages: ReturnType<typeof serializeMessage>[];
+}
+
+interface AttachmentPayload {
+  id?: string;
+  documentId?: string;
+  name?: string;
+  kind?: string;
+  sizeLabel?: string;
+  mimeType?: string;
+}
 
 function formatTimeLabel(iso: string): string {
   return new Date(iso).toLocaleTimeString([], {
@@ -83,6 +110,459 @@ async function readStoredDocBytes(doc: StoredDocument): Promise<Buffer | null> {
   return null;
 }
 
+function formatDocContextSnippet(doc: StoredDocument, prefix?: string): string {
+  const ocrText =
+    doc.extractedInfo && typeof doc.extractedInfo.extractedText === 'string'
+      ? doc.extractedInfo.extractedText.trim()
+      : '';
+  const analysisText =
+    doc.aiAnalysis && typeof doc.aiAnalysis.readableSummary === 'string'
+      ? doc.aiAnalysis.readableSummary.trim()
+      : '';
+  const combined = [
+    analysisText ? `AI document summary: ${analysisText}` : '',
+    ocrText ? `Extracted text: ${ocrText}` : '',
+  ]
+    .filter(Boolean)
+    .join(' | ');
+  if (!combined) return '';
+  const label = prefix ? `${prefix}${doc.originalName}` : doc.originalName;
+  return `[${label}]: ${combined.slice(0, 1500)}`;
+}
+
+async function persistCompletedTurn(params: {
+  store: VitecareStore;
+  userId: string;
+  convId: string;
+  convTitle: string;
+  convCategory: string;
+  priorMessageCount: number;
+  finalContent: string;
+  category: string;
+  attachments: AttachmentPayload[];
+  clientMessageId?: string;
+  aiResult: ClinicalTriageOutput;
+  selectiveContext: SelectiveHealthContextResult;
+  medicalEvidence: MedicalEvidenceBundle;
+}): Promise<CompletedTurnPayload> {
+  const {
+    store,
+    userId,
+    convId,
+    convTitle,
+    convCategory,
+    priorMessageCount,
+    finalContent,
+    category,
+    attachments,
+    clientMessageId,
+    aiResult,
+    selectiveContext,
+    medicalEvidence,
+  } = params;
+
+  const nowUser = new Date().toISOString();
+  const nowAssistant = new Date(Date.now() + 2).toISOString();
+  const userMsgId = newId('msg');
+  const assistantMsgId = newId('msg');
+
+  const userMsgRecord: StoredMessage = {
+    id: userMsgId,
+    conversationId: convId,
+    userId,
+    role: 'user',
+    content: finalContent,
+    category,
+    attachments: attachments.length > 0 ? attachments : null,
+    metadata: clientMessageId ? { clientMessageId } : null,
+    createdAt: nowUser,
+  };
+
+  let assessmentId: string | null = null;
+  let assessmentPromise: Promise<void> | null = null;
+  if (
+    aiResult.messageType === 'symptom-guidance' ||
+    aiResult.messageType === 'emergency'
+  ) {
+    assessmentId = newId('asm');
+    const urgencyForTable =
+      aiResult.urgencyLevel === 'none' ? 'routine-visit' : aiResult.urgencyLevel;
+    assessmentPromise = store.addAssessment({
+      id: assessmentId,
+      userId,
+      conversationId: convId,
+      reportedSymptoms: finalContent,
+      followUpAnswers: [],
+      riskFactors: {
+        contextEnabled: selectiveContext.enabled,
+        usedContextLabels: selectiveContext.usedContextLabels,
+      },
+      outcome: aiResult.reply,
+      urgencyLevel: urgencyForTable,
+      safetyWarnings: aiResult.safetyWarning ? [aiResult.safetyWarning] : [],
+      recommendations: aiResult.recommendations,
+      followUpInfo: aiResult.followUpQuestions.join(' | '),
+      aiProvider: aiResult.aiProvider,
+      createdAt: nowAssistant,
+    });
+  }
+
+  const assistantMsgRecord: StoredMessage = {
+    id: assistantMsgId,
+    conversationId: convId,
+    userId,
+    role: 'assistant',
+    content: aiResult.reply,
+    category: aiResult.messageType === 'chat' ? convCategory : aiResult.category,
+    followUpQuestions:
+      aiResult.followUpQuestions.length > 0 ? aiResult.followUpQuestions : null,
+    safetyWarning: aiResult.safetyWarning || null,
+    recommendations:
+      aiResult.recommendations.length > 0 ? aiResult.recommendations : null,
+    relatedAssetId: aiResult.relatedAssetId || null,
+    assessmentId,
+    metadata: {
+      messageType: aiResult.messageType,
+      urgencyLevel: aiResult.urgencyLevel,
+      sources: medicalEvidence.sources,
+      medicineInfo: medicalEvidence.medicineInfo || undefined,
+      usedContextLabels: selectiveContext.usedContextLabels,
+      aiProvider: aiResult.aiProvider,
+      suggestGuidedCheckIn: aiResult.suggestGuidedCheckIn || undefined,
+    },
+    createdAt: nowAssistant,
+  };
+
+  const newTitle =
+    priorMessageCount === 0
+      ? finalContent.length > 42
+        ? `${finalContent.slice(0, 42)}…`
+        : finalContent
+      : convTitle;
+
+  const updatedCategory =
+    aiResult.messageType === 'chat'
+      ? convCategory || 'General Health'
+      : aiResult.category || convCategory || 'General Health';
+
+  // ai_messages.assessment_id has no FK constraint on symptom_assessments, so all 4 writes execute safely in parallel.
+  const writeTasks: Promise<unknown>[] = [
+    store.addMessage(userMsgRecord),
+    store.addMessage(assistantMsgRecord),
+    store.updateConversation(convId, userId, newTitle, updatedCategory, nowAssistant),
+  ];
+  if (assessmentPromise) {
+    writeTasks.push(assessmentPromise);
+  }
+  await Promise.all(writeTasks);
+
+  return {
+    ok: true,
+    title: newTitle,
+    assessmentId: assessmentId || undefined,
+    personalContextUsed: selectiveContext.enabled,
+    usedContextLabels: selectiveContext.usedContextLabels,
+    sources: medicalEvidence.sources,
+    retrievalNotes: medicalEvidence.retrievalNotes,
+    messages: [serializeMessage(userMsgRecord), serializeMessage(assistantMsgRecord)],
+  };
+}
+
+interface PreparedTurnOk {
+  ok: true;
+  deduplicated?: CompletedTurnPayload;
+  conv: NonNullable<Awaited<ReturnType<VitecareStore['getConversation']>>>;
+  priorMessages: StoredMessage[];
+  finalContent: string;
+  category: string;
+  attachments: AttachmentPayload[];
+  clientMessageId?: string;
+  intent: AssistantIntent;
+  selectiveContext: SelectiveHealthContextResult;
+  medicalEvidence: MedicalEvidenceBundle;
+  ocrSnippets: string[];
+  multimodalAttachments: MultimodalAttachmentPart[];
+}
+
+interface PreparedTurnErr {
+  ok: false;
+  status: number;
+  error: string;
+}
+
+async function prepareAssistantTurn(
+  store: VitecareStore,
+  req: AuthenticatedRequest
+): Promise<PreparedTurnOk | PreparedTurnErr> {
+  const user = req.user!;
+  const convId = String(req.params.id || '');
+
+  const content = typeof req.body?.content === 'string' ? req.body.content.trim() : '';
+  const requestedCategory =
+    typeof req.body?.category === 'string' && req.body.category.trim()
+      ? req.body.category.trim().slice(0, 80)
+      : '';
+  const clientMessageId =
+    typeof req.body?.clientMessageId === 'string' && req.body.clientMessageId.trim()
+      ? req.body.clientMessageId.trim().slice(0, 80)
+      : undefined;
+  const attachments = Array.isArray(req.body?.attachments)
+    ? (req.body.attachments as AttachmentPayload[])
+    : [];
+
+  if (!content && attachments.length === 0) {
+    return { ok: false, status: 400, error: 'Message content or attachment is required.' };
+  }
+  if (content.length > 6000) {
+    return { ok: false, status: 400, error: 'Message is too long (maximum 6,000 characters).' };
+  }
+
+  if (!user.consents.symptomProcessing) {
+    await logSecurityEvent(store, {
+      userId: user.id,
+      eventType: 'ai_symptom_processing_without_consent',
+      resourceType: 'conversation',
+      resourceId: convId,
+      outcome: 'denied',
+      ipAddress: req.ip,
+    });
+    return {
+      ok: false,
+      status: 403,
+      error: 'Symptom guidance consent must be enabled in Privacy Settings before sending messages.',
+    };
+  }
+
+  const finalContent = content || `Attached ${attachments.length} file(s) for review.`;
+  const intent = classifyUserIntent(finalContent, attachments.length > 0);
+  const userContextConsent = user.consents.sharePersonalHealthContext !== false;
+  const allowContextForMessage =
+    intent !== 'greeting' &&
+    userContextConsent &&
+    req.body?.usePersonalHealthContext !== false;
+
+  // Determine external medical API queries up front so they run concurrently with DB reads.
+  const medicationQuery =
+    intent === 'medicine-lookup' ||
+    intent === 'symptom' ||
+    intent === 'medical-info' ||
+    intent === 'reproductive-health'
+      ? extractMedicationQuery(finalContent)
+      : null;
+  const nhsSlug =
+    intent === 'medical-info' || intent === 'symptom' ? mapNhsSlug(finalContent) : null;
+  const whoTopic = intent === 'medical-info' ? mapWhoTopic(finalContent) : null;
+
+  const shouldFetchEvidence =
+    intent !== 'greeting' &&
+    intent !== 'emergency' &&
+    Boolean(medicationQuery || nhsSlug || whoTopic);
+
+  const attachedDocIds = attachments
+    .slice(0, 3)
+    .map((att) => att.documentId)
+    .filter((id): id is string => Boolean(id));
+
+  const emptyEvidence: MedicalEvidenceBundle = {
+    sources: [],
+    medicineInfo: null,
+    evidencePromptBlock: '',
+    retrievalNotes: [],
+  };
+
+  // Single parallel wave eliminates the former sequential waterfall before Gemini starts.
+  const [
+    conv,
+    settings,
+    priorMessages,
+    fetchedDocs,
+    healthRows,
+    medicalEvidence,
+  ] = await Promise.all([
+    store.getConversation(convId, user.id),
+    store.getSystemSettings(),
+    store.getConversationMessages(convId, user.id),
+    attachedDocIds.length > 0
+      ? Promise.all(attachedDocIds.map((docId) => store.getDocumentById(docId)))
+      : Promise.resolve([]),
+    allowContextForMessage
+      ? Promise.all([
+          store.getAllergies(user.id),
+          store.getMedications(user.id),
+          store.getMedicalHistory(user.id),
+          store.getTestResults(user.id),
+          store.getDocuments(user.id),
+          store.getAssessments(user.id),
+        ])
+      : Promise.resolve([[], [], [], [], [], []] as [
+          Awaited<ReturnType<typeof store.getAllergies>>,
+          Awaited<ReturnType<typeof store.getMedications>>,
+          Awaited<ReturnType<typeof store.getMedicalHistory>>,
+          Awaited<ReturnType<typeof store.getTestResults>>,
+          Awaited<ReturnType<typeof store.getDocuments>>,
+          Awaited<ReturnType<typeof store.getAssessments>>,
+        ]),
+    shouldFetchEvidence
+      ? retrieveMedicalEvidence({
+          medicationQuery,
+          nhsSlug,
+          whoTopic,
+          maxWaitMs: CHAT_EVIDENCE_BUDGET_MS,
+        })
+      : Promise.resolve(emptyEvidence),
+  ]);
+
+  if (!conv) {
+    return { ok: false, status: 404, error: 'Conversation not found.' };
+  }
+  if (!settings.aiAssistantEnabled) {
+    return {
+      ok: false,
+      status: 503,
+      error: 'The Vitecare AI Health Assistant is temporarily paused for maintenance by an administrator.',
+    };
+  }
+
+  const category = requestedCategory || conv.category || 'General Health';
+
+  // Duplicate-submission guard via clientMessageId (already persisted)
+  if (clientMessageId) {
+    const existingUserIdx = priorMessages.findIndex(
+      (m) =>
+        m.role === 'user' &&
+        m.metadata &&
+        typeof m.metadata === 'object' &&
+        (m.metadata as Record<string, unknown>).clientMessageId === clientMessageId
+    );
+    if (existingUserIdx >= 0) {
+      const existingUser = priorMessages[existingUserIdx];
+      const existingAssistant = priorMessages
+        .slice(existingUserIdx + 1)
+        .find((m) => m.role === 'assistant');
+      if (existingAssistant) {
+        return {
+          ok: true,
+          deduplicated: {
+            ok: true,
+            deduplicated: true,
+            title: conv.title,
+            personalContextUsed: allowContextForMessage,
+            usedContextLabels: [],
+            sources: [],
+            retrievalNotes: [],
+            messages: [serializeMessage(existingUser), serializeMessage(existingAssistant)],
+          },
+          conv,
+          priorMessages,
+          finalContent,
+          category,
+          attachments,
+          clientMessageId,
+          intent,
+          selectiveContext: {
+            enabled: false,
+            allergies: [],
+            medications: [],
+            relevantHistory: [],
+            relevantLabs: [],
+            relevantDocuments: [],
+            recentAssessments: [],
+            usedContextLabels: [],
+          },
+          medicalEvidence: emptyEvidence,
+          ocrSnippets: [],
+          multimodalAttachments: [],
+        };
+      }
+    }
+  }
+
+  const ocrSnippets: string[] = [];
+  const multimodalAttachments: MultimodalAttachmentPart[] = [];
+  const ownedDocs = fetchedDocs.filter((d): d is StoredDocument => Boolean(d && d.userId === user.id));
+
+  const inlineDocs = ownedDocs
+    .filter((doc) => doc.mimeType.startsWith('image/') || doc.mimeType === 'application/pdf')
+    .slice(0, 2);
+
+  const inlineBytesList =
+    inlineDocs.length > 0
+      ? await Promise.all(inlineDocs.map((doc) => readStoredDocBytes(doc)))
+      : [];
+
+  for (const doc of ownedDocs) {
+    const snippet = formatDocContextSnippet(doc);
+    if (snippet) ocrSnippets.push(snippet);
+  }
+  inlineDocs.forEach((doc, idx) => {
+    const bytes = inlineBytesList[idx];
+    if (bytes && bytes.length > 0 && bytes.length <= MAX_CHAT_INLINE_DOC_BYTES) {
+      multimodalAttachments.push({
+        mimeType: doc.mimeType,
+        base64Data: bytes.toString('base64'),
+        filename: doc.originalName,
+      });
+    }
+  });
+
+  // Follow-up reference to a recently attached document in this thread
+  if (
+    ocrSnippets.length === 0 &&
+    /\b(document|report|lab|test|result|pdf|image|photo|prescription|scan)\b/i.test(finalContent)
+  ) {
+    const recentDocId = [...priorMessages]
+      .reverse()
+      .flatMap((m) =>
+        Array.isArray(m.attachments)
+          ? (m.attachments as Array<{ documentId?: string }>)
+          : []
+      )
+      .find((a) => typeof a?.documentId === 'string')?.documentId;
+    if (recentDocId) {
+      const doc = await store.getDocumentById(recentDocId);
+      if (doc && doc.userId === user.id) {
+        const snippet = formatDocContextSnippet(doc, 'Earlier attachment — ');
+        if (snippet) ocrSnippets.push(snippet);
+      }
+    }
+  }
+
+  const [allergies, medications, history, testResults, documents, assessments] = healthRows;
+  const selectiveContext = selectRelevantHealthContext({
+    query: finalContent,
+    category,
+    consentGranted: allowContextForMessage,
+    age: user.age,
+    bloodType: user.bloodType,
+    allergies,
+    medications,
+    history,
+    testResults,
+    documents,
+    assessments,
+  });
+
+  return {
+    ok: true,
+    conv,
+    priorMessages,
+    finalContent,
+    category,
+    attachments,
+    clientMessageId,
+    intent,
+    selectiveContext,
+    medicalEvidence,
+    ocrSnippets,
+    multimodalAttachments,
+  };
+}
+
+function writeSseEvent(res: Response, event: string, data: unknown): void {
+  if (res.writableEnded || res.destroyed) return;
+  res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+}
+
 export function createAssistantRouter(store: VitecareStore): Router {
   const router = Router();
   router.use(requireAuth(store));
@@ -98,6 +578,9 @@ export function createAssistantRouter(store: VitecareStore): Router {
     maxRequests: 15,
     keyPrefix: 'assistant-audio',
   });
+
+  // Deduplicates concurrent duplicate submissions carrying the same userId:convId:clientMessageId
+  const inFlightTurns = new Map<string, Promise<CompletedTurnPayload | { ok: false; status: number; error: string; retryable?: boolean }>>();
 
   router.get('/conversations', asyncRoute(async (req: AuthenticatedRequest, res) => {
     const user = req.user!;
@@ -227,383 +710,272 @@ export function createAssistantRouter(store: VitecareStore): Router {
     });
   }));
 
-  router.post('/conversations/:id/messages', messageRateLimit, asyncRoute(async (req: AuthenticatedRequest, res) => {
+  router.post('/conversations/:id/messages/stream', messageRateLimit, asyncRoute(async (req: AuthenticatedRequest, res) => {
     const user = req.user!;
     const convId = String(req.params.id || '');
-    const conv = await store.getConversation(convId, user.id);
-
-    if (!conv) {
-      res.status(404).json({ ok: false, error: 'Conversation not found.' });
-      return;
-    }
-
-    const settings = await store.getSystemSettings();
-    if (!settings.aiAssistantEnabled) {
-      res.status(503).json({
-        ok: false,
-        error: 'The Vitecare AI Health Assistant is temporarily paused for maintenance by an administrator.',
-      });
-      return;
-    }
-
-    if (!user.consents.symptomProcessing) {
-      await logSecurityEvent(store, {
-        userId: user.id,
-        eventType: 'ai_symptom_processing_without_consent',
-        resourceType: 'conversation',
-        resourceId: convId,
-        outcome: 'denied',
-        ipAddress: req.ip,
-      });
-      res.status(403).json({
-        ok: false,
-        error: 'Symptom guidance consent must be enabled in Privacy Settings before sending messages.',
-      });
-      return;
-    }
-
-    const content = typeof req.body?.content === 'string' ? req.body.content.trim() : '';
-    const category =
-      typeof req.body?.category === 'string' && req.body.category.trim()
-        ? req.body.category.trim().slice(0, 80)
-        : conv.category || 'General Health';
-    const clientMessageId =
+    const bodyClientMessageId =
       typeof req.body?.clientMessageId === 'string' && req.body.clientMessageId.trim()
         ? req.body.clientMessageId.trim().slice(0, 80)
         : undefined;
-    const attachments = Array.isArray(req.body?.attachments)
-      ? (req.body.attachments as Array<{
-          id?: string;
-          documentId?: string;
-          name?: string;
-          kind?: string;
-          sizeLabel?: string;
-          mimeType?: string;
-        }>)
-      : [];
+    const dedupKey = bodyClientMessageId ? `${user.id}:${convId}:${bodyClientMessageId}` : null;
 
-    if (!content && attachments.length === 0) {
-      res.status(400).json({ ok: false, error: 'Message content or attachment is required.' });
+    if (dedupKey && inFlightTurns.has(dedupKey)) {
+      const existingResult = await inFlightTurns.get(dedupKey)!;
+      if (!existingResult.ok) {
+        const err = existingResult as { ok: false; status: number; error: string; retryable?: boolean };
+        res.status(err.status).json(err);
+        return;
+      }
+      res.json({ ...existingResult, deduplicated: true });
       return;
     }
 
-    if (content.length > 6000) {
-      res.status(400).json({ ok: false, error: 'Message is too long (maximum 6,000 characters).' });
+    const prepared = await prepareAssistantTurn(store, req);
+    if (!prepared.ok) {
+      const errRes = prepared as PreparedTurnErr;
+      res.status(errRes.status).json({ ok: false, error: errRes.error });
       return;
     }
 
-    const priorMessages = await store.getConversationMessages(convId, user.id);
-
-    // Duplicate-submission guard via clientMessageId
-    if (clientMessageId) {
-      const existingUserIdx = priorMessages.findIndex(
-        (m) =>
-          m.role === 'user' &&
-          m.metadata &&
-          typeof m.metadata === 'object' &&
-          (m.metadata as Record<string, unknown>).clientMessageId === clientMessageId
-      );
-      if (existingUserIdx >= 0) {
-        const existingUser = priorMessages[existingUserIdx];
-        const existingAssistant = priorMessages
-          .slice(existingUserIdx + 1)
-          .find((m) => m.role === 'assistant');
-        if (existingAssistant) {
-          res.json({
-            ok: true,
-            deduplicated: true,
-            title: conv.title,
-            messages: [serializeMessage(existingUser), serializeMessage(existingAssistant)],
-          });
-          return;
-        }
-      }
+    if (prepared.deduplicated) {
+      res.json(prepared.deduplicated);
+      return;
     }
 
-    const finalContent =
-      content || `Attached ${attachments.length} file(s) for review.`;
+    res.status(200);
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders?.();
 
-    // Collect OCR, AI summary, and optional inline multimodal bytes from attached documents owned by the caller
-    const ocrSnippets: string[] = [];
-    const multimodalAttachments: MultimodalAttachmentPart[] = [];
-    for (const att of attachments.slice(0, 3)) {
-      if (att.documentId) {
-        const doc = await store.getDocumentById(att.documentId);
-        if (doc && doc.userId === user.id) {
-          const ocrText =
-            doc.extractedInfo && typeof doc.extractedInfo.extractedText === 'string'
-              ? doc.extractedInfo.extractedText.trim()
-              : '';
-          const analysisText =
-            doc.aiAnalysis && typeof doc.aiAnalysis.readableSummary === 'string'
-              ? doc.aiAnalysis.readableSummary.trim()
-              : '';
-          const combined = [
-            analysisText ? `AI document summary: ${analysisText}` : '',
-            ocrText ? `Extracted text: ${ocrText}` : '',
-          ]
-            .filter(Boolean)
-            .join(' | ');
-          if (combined) {
-            ocrSnippets.push(`[${doc.originalName}]: ${combined.slice(0, 1500)}`);
-          }
-
-          if (
-            multimodalAttachments.length < 2 &&
-            (doc.mimeType.startsWith('image/') || doc.mimeType === 'application/pdf')
-          ) {
-            const bytes = await readStoredDocBytes(doc);
-            if (bytes && bytes.length > 0 && bytes.length <= MAX_CHAT_INLINE_DOC_BYTES) {
-              multimodalAttachments.push({
-                mimeType: doc.mimeType,
-                base64Data: bytes.toString('base64'),
-                filename: doc.originalName,
-              });
-            }
-          }
-        }
+    const abortController = new AbortController();
+    const onClose = () => {
+      if (!res.writableEnded) {
+        abortController.abort();
       }
-    }
+    };
+    req.on('close', onClose);
 
-    // If user asks a follow-up question about a recently uploaded document in this thread, include its OCR context
-    if (ocrSnippets.length === 0 && /\b(document|report|lab|test|result|pdf|image|photo|prescription|scan)\b/i.test(finalContent)) {
-      const recentDocId = [...priorMessages]
-        .reverse()
-        .flatMap((m) =>
-          Array.isArray(m.attachments)
-            ? (m.attachments as Array<{ documentId?: string }>)
-            : []
-        )
-        .find((a) => typeof a?.documentId === 'string')?.documentId;
-      if (recentDocId) {
-        const doc = await store.getDocumentById(recentDocId);
-        if (doc && doc.userId === user.id) {
-          const ocrText =
-            doc.extractedInfo && typeof doc.extractedInfo.extractedText === 'string'
-              ? doc.extractedInfo.extractedText.trim()
-              : '';
-          const analysisText =
-            doc.aiAnalysis && typeof doc.aiAnalysis.readableSummary === 'string'
-              ? doc.aiAnalysis.readableSummary.trim()
-              : '';
-          const combined = [
-            analysisText ? `AI document summary: ${analysisText}` : '',
-            ocrText ? `Extracted text: ${ocrText}` : '',
-          ]
-            .filter(Boolean)
-            .join(' | ');
-          if (combined) {
-            ocrSnippets.push(`[Earlier attachment — ${doc.originalName}]: ${combined.slice(0, 1500)}`);
-          }
-        }
-      }
-    }
-
-    const intent = classifyUserIntent(finalContent, attachments.length > 0);
-
-    const [allergies, medications, history, testResults, documents, assessments] =
-      intent === 'greeting'
-        ? [[], [], [], [], [], []]
-        : await Promise.all([
-            store.getAllergies(user.id),
-            store.getMedications(user.id),
-            store.getMedicalHistory(user.id),
-            store.getTestResults(user.id),
-            store.getDocuments(user.id),
-            store.getAssessments(user.id),
-          ]);
-
-    const userContextConsent = user.consents.sharePersonalHealthContext !== false;
-    const allowContextForMessage =
-      intent !== 'greeting' &&
-      userContextConsent &&
-      req.body?.usePersonalHealthContext !== false;
-
-    const selectiveContext = selectRelevantHealthContext({
-      query: finalContent,
-      category,
-      consentGranted: allowContextForMessage,
-      age: user.age,
-      bloodType: user.bloodType,
-      allergies,
-      medications,
-      history,
-      testResults,
-      documents,
-      assessments,
+    writeSseEvent(res, 'start', {
+      intent: prepared.intent,
+      urgencyLevel: prepared.intent === 'emergency' ? 'emergency' : undefined,
+      messageType:
+        prepared.intent === 'emergency'
+          ? 'emergency'
+          : prepared.intent === 'symptom'
+            ? 'symptom-guidance'
+            : prepared.intent === 'medicine-lookup'
+              ? 'medicine-info'
+              : undefined,
     });
 
-    // Retrieve external medical evidence when relevant (including named medicines on reproductive-health queries)
-    let medicalEvidence: Awaited<ReturnType<typeof retrieveMedicalEvidence>> = {
-      sources: [],
-      medicineInfo: null,
-      evidencePromptBlock: '',
-      retrievalNotes: [],
-    };
-    if (intent !== 'greeting' && intent !== 'emergency') {
-      const medicationQuery =
-        intent === 'medicine-lookup' ||
-        intent === 'symptom' ||
-        intent === 'medical-info' ||
-        intent === 'reproductive-health'
-          ? extractMedicationQuery(finalContent)
-          : null;
-      const nhsSlug =
-        intent === 'medical-info' || intent === 'symptom' ? mapNhsSlug(finalContent) : null;
-      const whoTopic =
-        intent === 'medical-info' ? mapWhoTopic(finalContent) : null;
-
-      if (medicationQuery || nhsSlug || whoTopic) {
-        medicalEvidence = await retrieveMedicalEvidence({
-          medicationQuery,
-          nhsSlug,
-          whoTopic,
-        });
-      }
-    }
-
-    const aiResult = await runClinicalTriage({
-      userMessage: finalContent,
-      category,
-      intent,
-      patientContext: {
-        age: user.age,
-        bloodType: user.bloodType,
-        allergies: selectiveContext.allergies.map((a) => ({
-          allergen: a.allergen,
-          severity: a.severity,
-        })),
-        medications: selectiveContext.medications.map((m) => ({
-          name: m.name,
-          dosage: m.dosage,
-        })),
-      },
-      selectiveContext,
-      historyMessages: priorMessages.map((m) => ({ role: m.role, content: m.content })),
-      attachmentOcrContext: ocrSnippets.length > 0 ? ocrSnippets.join('\n') : undefined,
-      multimodalAttachments: multimodalAttachments.length > 0 ? multimodalAttachments : undefined,
-      medicalEvidenceBlock: medicalEvidence.evidencePromptBlock || undefined,
-      retrievalNotes: medicalEvidence.retrievalNotes.length > 0 ? medicalEvidence.retrievalNotes : undefined,
-    });
-
-    if (!aiResult.ok) {
-      const errorRes = aiResult as { ok: false; status: number; error: string; retryable?: boolean };
-      res.status(errorRes.status).json({
-        ok: false,
-        error: errorRes.error,
-        retryable:
-          typeof errorRes.retryable === 'boolean'
-            ? errorRes.retryable
-            : errorRes.status >= 500 || errorRes.status === 429,
-      });
-      return;
-    }
-
-    const nowUser = new Date().toISOString();
-    const nowAssistant = new Date(Date.now() + 2).toISOString();
-    const userMsgId = newId('msg');
-    const assistantMsgId = newId('msg');
-
-    const userMsgRecord: StoredMessage = {
-      id: userMsgId,
-      conversationId: convId,
-      userId: user.id,
-      role: 'user',
-      content: finalContent,
-      category,
-      attachments: attachments.length > 0 ? attachments : null,
-      metadata: clientMessageId ? { clientMessageId } : null,
-      createdAt: nowUser,
-    };
-    await store.addMessage(userMsgRecord);
-
-    // Only record structured symptom assessments for actual symptom / emergency guidance
-    let assessmentId: string | null = null;
-    if (
-      aiResult.result.messageType === 'symptom-guidance' ||
-      aiResult.result.messageType === 'emergency'
-    ) {
-      assessmentId = newId('asm');
-      const urgencyForTable =
-        aiResult.result.urgencyLevel === 'none' ? 'routine-visit' : aiResult.result.urgencyLevel;
-      await store.addAssessment({
-        id: assessmentId,
-        userId: user.id,
-        conversationId: convId,
-        reportedSymptoms: finalContent,
-        followUpAnswers: [],
-        riskFactors: {
-          contextEnabled: selectiveContext.enabled,
-          usedContextLabels: selectiveContext.usedContextLabels,
+    const turnPromise = (async () => {
+      const aiResult = await runClinicalTriageStream(
+        {
+          userMessage: prepared.finalContent,
+          category: prepared.category,
+          intent: prepared.intent,
+          patientContext: {
+            age: user.age,
+            bloodType: user.bloodType,
+            allergies: prepared.selectiveContext.allergies.map((a) => ({
+              allergen: a.allergen,
+              severity: a.severity,
+            })),
+            medications: prepared.selectiveContext.medications.map((m) => ({
+              name: m.name,
+              dosage: m.dosage,
+            })),
+          },
+          selectiveContext: prepared.selectiveContext,
+          historyMessages: prepared.priorMessages.map((m) => ({ role: m.role, content: m.content })),
+          attachmentOcrContext: prepared.ocrSnippets.length > 0 ? prepared.ocrSnippets.join('\n') : undefined,
+          multimodalAttachments:
+            prepared.multimodalAttachments.length > 0 ? prepared.multimodalAttachments : undefined,
+          medicalEvidenceBlock: prepared.medicalEvidence.evidencePromptBlock || undefined,
+          retrievalNotes:
+            prepared.medicalEvidence.retrievalNotes.length > 0
+              ? prepared.medicalEvidence.retrievalNotes
+              : undefined,
         },
-        outcome: aiResult.result.reply,
-        urgencyLevel: urgencyForTable,
-        safetyWarnings: aiResult.result.safetyWarning ? [aiResult.result.safetyWarning] : [],
-        recommendations: aiResult.result.recommendations,
-        followUpInfo: aiResult.result.followUpQuestions.join(' | '),
-        aiProvider: aiResult.result.aiProvider,
-        createdAt: nowAssistant,
+        {
+          signal: abortController.signal,
+          onTextDelta: (delta) => {
+            writeSseEvent(res, 'delta', { text: delta });
+          },
+        }
+      );
+
+      if (!aiResult.ok) {
+        const errorRes = aiResult as { ok: false; status: number; error: string; retryable?: boolean };
+        return {
+          ok: false as const,
+          status: errorRes.status,
+          error: errorRes.error,
+          retryable:
+            typeof errorRes.retryable === 'boolean'
+              ? errorRes.retryable
+              : errorRes.status >= 500 || errorRes.status === 429,
+        };
+      }
+
+      return persistCompletedTurn({
+        store,
+        userId: user.id,
+        convId,
+        convTitle: prepared.conv.title,
+        convCategory: prepared.conv.category,
+        priorMessageCount: prepared.priorMessages.length,
+        finalContent: prepared.finalContent,
+        category: prepared.category,
+        attachments: prepared.attachments,
+        clientMessageId: prepared.clientMessageId,
+        aiResult: aiResult.result,
+        selectiveContext: prepared.selectiveContext,
+        medicalEvidence: prepared.medicalEvidence,
       });
+    })();
+
+    if (dedupKey) {
+      inFlightTurns.set(dedupKey, turnPromise);
     }
 
-    const assistantMsgRecord: StoredMessage = {
-      id: assistantMsgId,
-      conversationId: convId,
-      userId: user.id,
-      role: 'assistant',
-      content: aiResult.result.reply,
-      category:
-        aiResult.result.messageType === 'chat'
-          ? conv.category
-          : aiResult.result.category,
-      followUpQuestions:
-        aiResult.result.followUpQuestions.length > 0
-          ? aiResult.result.followUpQuestions
-          : null,
-      safetyWarning: aiResult.result.safetyWarning || null,
-      recommendations:
-        aiResult.result.recommendations.length > 0
-          ? aiResult.result.recommendations
-          : null,
-      relatedAssetId: aiResult.result.relatedAssetId || null,
-      assessmentId,
-      metadata: {
-        messageType: aiResult.result.messageType,
-        urgencyLevel: aiResult.result.urgencyLevel,
-        sources: medicalEvidence.sources,
-        medicineInfo: medicalEvidence.medicineInfo || undefined,
-        usedContextLabels: selectiveContext.usedContextLabels,
-        aiProvider: aiResult.result.aiProvider,
-        suggestGuidedCheckIn: aiResult.result.suggestGuidedCheckIn || undefined,
-      },
-      createdAt: nowAssistant,
-    };
-    await store.addMessage(assistantMsgRecord);
+    try {
+      const outcome = await turnPromise;
+      if (!outcome.ok) {
+        const errOutcome = outcome as { ok: false; status: number; error: string; retryable?: boolean };
+        writeSseEvent(res, 'error', {
+          status: errOutcome.status,
+          error: errOutcome.error,
+          retryable: errOutcome.retryable,
+        });
+      } else {
+        writeSseEvent(res, 'complete', outcome);
+      }
+    } finally {
+      req.off('close', onClose);
+      if (dedupKey && inFlightTurns.get(dedupKey) === turnPromise) {
+        inFlightTurns.delete(dedupKey);
+      }
+      if (!res.writableEnded) {
+        res.end();
+      }
+    }
+  }));
 
-    const newTitle =
-      priorMessages.length === 0
-        ? finalContent.length > 42
-          ? `${finalContent.slice(0, 42)}…`
-          : finalContent
-        : conv.title;
+  router.post('/conversations/:id/messages', messageRateLimit, asyncRoute(async (req: AuthenticatedRequest, res) => {
+    const user = req.user!;
+    const convId = String(req.params.id || '');
+    const bodyClientMessageId =
+      typeof req.body?.clientMessageId === 'string' && req.body.clientMessageId.trim()
+        ? req.body.clientMessageId.trim().slice(0, 80)
+        : undefined;
+    const dedupKey = bodyClientMessageId ? `${user.id}:${convId}:${bodyClientMessageId}` : null;
 
-    const updatedCategory =
-      aiResult.result.messageType === 'chat'
-        ? conv.category || 'General Health'
-        : aiResult.result.category || conv.category || 'General Health';
+    if (dedupKey && inFlightTurns.has(dedupKey)) {
+      const existingResult = await inFlightTurns.get(dedupKey)!;
+      if (!existingResult.ok) {
+        const err = existingResult as { ok: false; status: number; error: string; retryable?: boolean };
+        res.status(err.status).json(err);
+        return;
+      }
+      res.status(200).json({ ...existingResult, deduplicated: true });
+      return;
+    }
 
-    await store.updateConversation(convId, user.id, newTitle, updatedCategory, nowAssistant);
+    const prepared = await prepareAssistantTurn(store, req);
+    if (!prepared.ok) {
+      const errRes = prepared as PreparedTurnErr;
+      res.status(errRes.status).json({ ok: false, error: errRes.error });
+      return;
+    }
 
-    res.status(201).json({
-      ok: true,
-      title: newTitle,
-      assessmentId: assessmentId || undefined,
-      personalContextUsed: selectiveContext.enabled,
-      usedContextLabels: selectiveContext.usedContextLabels,
-      sources: medicalEvidence.sources,
-      retrievalNotes: medicalEvidence.retrievalNotes,
-      messages: [serializeMessage(userMsgRecord), serializeMessage(assistantMsgRecord)],
-    });
+    if (prepared.deduplicated) {
+      res.json(prepared.deduplicated);
+      return;
+    }
+
+    const turnPromise = (async () => {
+      const aiResult = await runClinicalTriage({
+        userMessage: prepared.finalContent,
+        category: prepared.category,
+        intent: prepared.intent,
+        patientContext: {
+          age: user.age,
+          bloodType: user.bloodType,
+          allergies: prepared.selectiveContext.allergies.map((a) => ({
+            allergen: a.allergen,
+            severity: a.severity,
+          })),
+          medications: prepared.selectiveContext.medications.map((m) => ({
+            name: m.name,
+            dosage: m.dosage,
+          })),
+        },
+        selectiveContext: prepared.selectiveContext,
+        historyMessages: prepared.priorMessages.map((m) => ({ role: m.role, content: m.content })),
+        attachmentOcrContext: prepared.ocrSnippets.length > 0 ? prepared.ocrSnippets.join('\n') : undefined,
+        multimodalAttachments:
+          prepared.multimodalAttachments.length > 0 ? prepared.multimodalAttachments : undefined,
+        medicalEvidenceBlock: prepared.medicalEvidence.evidencePromptBlock || undefined,
+        retrievalNotes:
+          prepared.medicalEvidence.retrievalNotes.length > 0
+            ? prepared.medicalEvidence.retrievalNotes
+            : undefined,
+      });
+
+      if (!aiResult.ok) {
+        const errorRes = aiResult as { ok: false; status: number; error: string; retryable?: boolean };
+        return {
+          ok: false as const,
+          status: errorRes.status,
+          error: errorRes.error,
+          retryable:
+            typeof errorRes.retryable === 'boolean'
+              ? errorRes.retryable
+              : errorRes.status >= 500 || errorRes.status === 429,
+        };
+      }
+
+      return persistCompletedTurn({
+        store,
+        userId: user.id,
+        convId,
+        convTitle: prepared.conv.title,
+        convCategory: prepared.conv.category,
+        priorMessageCount: prepared.priorMessages.length,
+        finalContent: prepared.finalContent,
+        category: prepared.category,
+        attachments: prepared.attachments,
+        clientMessageId: prepared.clientMessageId,
+        aiResult: aiResult.result,
+        selectiveContext: prepared.selectiveContext,
+        medicalEvidence: prepared.medicalEvidence,
+      });
+    })();
+
+    if (dedupKey) {
+      inFlightTurns.set(dedupKey, turnPromise);
+    }
+
+    try {
+      const outcome = await turnPromise;
+      if (!outcome.ok) {
+        const errOutcome = outcome as { ok: false; status: number; error: string; retryable?: boolean };
+        res.status(errOutcome.status).json({
+          ok: false,
+          error: errOutcome.error,
+          retryable: errOutcome.retryable,
+        });
+        return;
+      }
+      res.status(201).json(outcome);
+    } finally {
+      if (dedupKey && inFlightTurns.get(dedupKey) === turnPromise) {
+        inFlightTurns.delete(dedupKey);
+      }
+    }
   }));
 
   router.get('/assessments', asyncRoute(async (req: AuthenticatedRequest, res) => {
