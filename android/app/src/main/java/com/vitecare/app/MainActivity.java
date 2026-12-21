@@ -969,6 +969,7 @@ public class MainActivity extends BridgeActivity {
             return;
         }
 
+        final boolean finalNetworkEnabled = networkEnabled;
         final String primaryProvider = gpsEnabled ? LocationManager.GPS_PROVIDER : LocationManager.NETWORK_PROVIDER;
         final boolean[] resolved = { false };
 
@@ -1022,7 +1023,7 @@ public class MainActivity extends BridgeActivity {
                             resolved[0] = true;
                             cancelPendingLocation();
                             dispatchLocationResultSuccess(loc);
-                        } else if (networkEnabled && !LocationManager.NETWORK_PROVIDER.equals(primaryProvider)) {
+                        } else if (finalNetworkEnabled && !LocationManager.NETWORK_PROVIDER.equals(primaryProvider)) {
                             // Try network provider before timing out
                             try {
                                 lm.getCurrentLocation(
