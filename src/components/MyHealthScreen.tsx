@@ -49,27 +49,30 @@ interface MyHealthScreenProps {
   documents: MedicalDocumentItem[];
   timelineEvents?: HealthTimelineEvent[];
   onUpdateBloodType: (bloodType: string) => Promise<void> | void;
-  onAddAllergy: (record: AllergyRecord) => Promise<void> | void;
+  onAddAllergy: (record: AllergyRecord) => Promise<boolean | void> | void;
   onUpdateAllergy: (
     id: string,
     patch: Partial<Pick<AllergyRecord, 'allergen' | 'reaction' | 'severity' | 'recordedDate'>>
-  ) => Promise<void> | void;
+  ) => Promise<boolean | void> | void;
   onRemoveAllergy: (id: string) => Promise<void> | void;
-  onAddMedication: (record: MedicationRecord) => Promise<void> | void;
-  onUpdateMedication: (id: string, patch: Partial<Omit<MedicationRecord, 'id'>>) => Promise<void> | void;
+  onAddMedication: (record: MedicationRecord) => Promise<boolean | void> | void;
+  onUpdateMedication: (
+    id: string,
+    patch: Partial<Omit<MedicationRecord, 'id'>>
+  ) => Promise<boolean | void> | void;
   onToggleMedication: (id: string) => Promise<void> | void;
   onRemoveMedication: (id: string) => Promise<void> | void;
-  onAddHistoryRecord: (record: Omit<MedicalHistoryItem, 'id'>) => Promise<void> | void;
+  onAddHistoryRecord: (record: Omit<MedicalHistoryItem, 'id'>) => Promise<boolean | void> | void;
   onUpdateHistoryRecord: (
     id: string,
     patch: Partial<Omit<MedicalHistoryItem, 'id'>>
-  ) => Promise<void> | void;
+  ) => Promise<boolean | void> | void;
   onDeleteHistoryRecord: (id: string) => Promise<void> | void;
-  onAddTestResult: (record: Omit<TestResultRecord, 'id'>) => Promise<void> | void;
+  onAddTestResult: (record: Omit<TestResultRecord, 'id'>) => Promise<boolean | void> | void;
   onUpdateTestResult: (
     id: string,
     patch: Partial<Omit<TestResultRecord, 'id'>>
-  ) => Promise<void> | void;
+  ) => Promise<boolean | void> | void;
   onDeleteTestResult: (id: string) => Promise<void> | void;
   onUploadDocument?: (
     file: File,
@@ -257,10 +260,12 @@ export function MyHealthScreen({
       summary: histSummary.trim(),
     };
 
-    if (editingHistoryId) {
-      await onUpdateHistoryRecord(editingHistoryId, payload);
-    } else {
-      await onAddHistoryRecord(payload);
+    const ok = editingHistoryId
+      ? await onUpdateHistoryRecord(editingHistoryId, payload)
+      : await onAddHistoryRecord(payload);
+    if (ok === false) {
+      setHistError('Unable to save health record right now. Please check your connection and try again.');
+      return;
     }
     resetHistoryForm();
   };
@@ -292,21 +297,23 @@ export function MyHealthScreen({
       return;
     }
     setAllergyError('');
-    if (editingAllergyId) {
-      await onUpdateAllergy(editingAllergyId, {
-        allergen: allergen.trim(),
-        reaction: reaction.trim(),
-        severity,
-      });
-    } else {
-      await onAddAllergy(
-        buildAllergyRecord(
-          allergen,
-          reaction,
+    const ok = editingAllergyId
+      ? await onUpdateAllergy(editingAllergyId, {
+          allergen: allergen.trim(),
+          reaction: reaction.trim(),
           severity,
-          new Date().toISOString().slice(0, 10)
-        )
-      );
+        })
+      : await onAddAllergy(
+          buildAllergyRecord(
+            allergen,
+            reaction,
+            severity,
+            new Date().toISOString().slice(0, 10)
+          )
+        );
+    if (ok === false) {
+      setAllergyError('Unable to save allergy right now. Please check your connection and try again.');
+      return;
     }
     resetAllergyForm();
   };
@@ -339,24 +346,26 @@ export function MyHealthScreen({
       return;
     }
     setMedError('');
-    if (editingMedId) {
-      await onUpdateMedication(editingMedId, {
-        name: medName.trim(),
-        dosage: medDosage.trim(),
-        schedule: medSchedule.trim(),
-        purpose: medPurpose.trim(),
-        startDate: medStartDate.trim() || undefined,
-        endDate: medEndDate.trim() || undefined,
-        prescribingClinician: medClinician.trim() || undefined,
-      });
-    } else {
-      await onAddMedication(
-        buildMedicationRecord(medName, medDosage, medSchedule, medPurpose, {
-          startDate: medStartDate,
-          endDate: medEndDate,
-          prescribingClinician: medClinician,
+    const ok = editingMedId
+      ? await onUpdateMedication(editingMedId, {
+          name: medName.trim(),
+          dosage: medDosage.trim(),
+          schedule: medSchedule.trim(),
+          purpose: medPurpose.trim(),
+          startDate: medStartDate.trim() || undefined,
+          endDate: medEndDate.trim() || undefined,
+          prescribingClinician: medClinician.trim() || undefined,
         })
-      );
+      : await onAddMedication(
+          buildMedicationRecord(medName, medDosage, medSchedule, medPurpose, {
+            startDate: medStartDate,
+            endDate: medEndDate,
+            prescribingClinician: medClinician,
+          })
+        );
+    if (ok === false) {
+      setMedError('Unable to save medication right now. Please check your connection and try again.');
+      return;
     }
     resetMedForm();
   };
@@ -401,10 +410,12 @@ export function MyHealthScreen({
       date: labDate || new Date().toISOString().slice(0, 10),
       notes: labNotes.trim(),
     };
-    if (editingLabId) {
-      await onUpdateTestResult(editingLabId, payload);
-    } else {
-      await onAddTestResult(payload);
+    const ok = editingLabId
+      ? await onUpdateTestResult(editingLabId, payload)
+      : await onAddTestResult(payload);
+    if (ok === false) {
+      setLabError('Unable to save test result right now. Please check your connection and try again.');
+      return;
     }
     resetLabForm();
   };

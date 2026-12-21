@@ -12,6 +12,7 @@ import {
   ShieldCheck,
   Stethoscope,
   Thermometer,
+  WifiOff,
   Wind,
 } from 'lucide-react';
 import type { ConsentPreferences, UserProfile } from '../types/vitecare';
@@ -20,6 +21,8 @@ import { ENABLE_TEMP_ADMIN_ENTRY } from '../config/adminEntry';
 
 interface WelcomeOnboardingProps {
   profile: UserProfile;
+  isOffline?: boolean;
+  onRetryConnection?: () => void;
   onCompleteGuest: (updatedProfile: UserProfile) => void;
   onAuthenticated: () => Promise<void>;
   onOpenAdmin?: () => void;
@@ -29,6 +32,8 @@ type WelcomeStep = 'welcome' | 'account' | 'consent' | 'verify';
 
 export function WelcomeOnboarding({
   profile,
+  isOffline = false,
+  onRetryConnection,
   onCompleteGuest,
   onAuthenticated,
   onOpenAdmin,
@@ -291,6 +296,33 @@ export function WelcomeOnboarding({
           </button>
         </div>
       </header>
+
+      {isOffline && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="w-full max-w-6xl mx-auto px-5 sm:px-8 pt-2"
+        >
+          <div className="rounded-2xl bg-[#FBE8E8] border border-[#F0C6C6] px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-[14px] text-[#8E2416]">
+            <span className="inline-flex items-center gap-2 font-medium">
+              <WifiOff className="w-4 h-4 shrink-0" aria-hidden="true" />
+              <span>
+                You appear to be offline. You can continue locally as a guest right now, or retry once internet returns to sign in.
+              </span>
+            </span>
+            {onRetryConnection && (
+              <button
+                type="button"
+                onClick={onRetryConnection}
+                className="min-h-[36px] px-3.5 rounded-xl bg-white hover:bg-[#FFF9F6] border border-[#E5D5CD] text-[#2A1F1D] text-[13px] font-semibold inline-flex items-center gap-1.5"
+              >
+                <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>Retry Connection</span>
+              </button>
+            )}
+          </div>
+        </div>
+      )}
 
       <main className="flex-1 w-full max-w-6xl mx-auto px-5 sm:px-8 py-6 sm:py-10 flex items-center">
         {step === 'welcome' && (

@@ -58,6 +58,7 @@ import {
   getPendingOfflineSyncCount,
 } from './services/offlineSync';
 import {
+  ensureNativeSessionTokenRestored,
   serverUserToProfile,
   setInMemoryAdminToken,
   setInMemorySessionToken,
@@ -318,16 +319,24 @@ export default function App() {
       const detail = (event as CustomEvent<{ pendingCount?: number }>).detail;
       setPendingSyncCount(detail?.pendingCount ?? getPendingOfflineSyncCount());
     };
+    const onNativeReady = () => {
+      const restored = ensureNativeSessionTokenRestored();
+      if (restored && navigator.onLine !== false) {
+        void syncPendingAndRefresh();
+      }
+    };
 
     window.addEventListener('online', onOnline);
     window.addEventListener('offline', onOffline);
     window.addEventListener('vitecare:connection', onConnChange);
     window.addEventListener('vitecare:syncQueueChanged', onQueueChange);
+    window.addEventListener('vitecareNativeReady', onNativeReady);
     return () => {
       window.removeEventListener('online', onOnline);
       window.removeEventListener('offline', onOffline);
       window.removeEventListener('vitecare:connection', onConnChange);
       window.removeEventListener('vitecare:syncQueueChanged', onQueueChange);
+      window.removeEventListener('vitecareNativeReady', onNativeReady);
     };
   }, [syncPendingAndRefresh]);
 
@@ -709,43 +718,47 @@ export default function App() {
     await refreshTimelineIfSignedIn();
   };
 
-  const handleAddAllergy = async (record: AllergyRecord) => {
+  const handleAddAllergy = async (record: AllergyRecord): Promise<boolean> => {
     if (isAuthenticated) {
       const res = await vitecareApi.addAllergy(record);
       if (!res.ok) {
         const errRes = res as { ok: false; error: string };
         setGlobalError(errRes.error);
-        return;
+        return false;
       }
+      setGlobalError('');
       setState((prev) => ({ ...prev, allergies: [res.data.allergy, ...prev.allergies] }));
       await refreshTimelineIfSignedIn();
-      return;
+      return true;
     }
     setState((prev) => ({ ...prev, allergies: [record, ...prev.allergies] }));
+    return true;
   };
 
   const handleUpdateAllergy = async (
     id: string,
     patch: Partial<Pick<AllergyRecord, 'allergen' | 'reaction' | 'severity' | 'recordedDate'>>
-  ) => {
+  ): Promise<boolean> => {
     if (isAuthenticated) {
       const res = await vitecareApi.updateAllergy(id, patch);
       if (!res.ok) {
         const errRes = res as { ok: false; error: string };
         setGlobalError(errRes.error);
-        return;
+        return false;
       }
+      setGlobalError('');
       setState((prev) => ({
         ...prev,
         allergies: prev.allergies.map((a) => (a.id === id ? res.data.allergy : a)),
       }));
       await refreshTimelineIfSignedIn();
-      return;
+      return true;
     }
     setState((prev) => ({
       ...prev,
       allergies: prev.allergies.map((a) => (a.id === id ? { ...a, ...patch } : a)),
     }));
+    return true;
   };
 
   const handleRemoveAllergy = async (id: string) => {
@@ -761,43 +774,50 @@ export default function App() {
     await refreshTimelineIfSignedIn();
   };
 
-  const handleAddMedication = async (record: MedicationRecord) => {
+  const handleAddMedication = async (record: MedicationRecord): Promise<boolean> => {
     if (isAuthenticated) {
       const res = await vitecareApi.addMedication(record);
       if (!res.ok) {
         const errRes = res as { ok: false; error: string };
         setGlobalError(errRes.error);
-        return;
+        return false;
       }
+      setGlobalError('');
       setState((prev) => ({
         ...prev,
         medications: [res.data.medication, ...prev.medications],
       }));
       await refreshTimelineIfSignedIn();
-      return;
+      return true;
     }
     setState((prev) => ({ ...prev, medications: [record, ...prev.medications] }));
+    return true;
   };
 
-  const handleUpdateMedication = async (id: string, patch: Partial<Omit<MedicationRecord, 'id'>>) => {
+  const handleUpdateMedication = async (
+    id: string,
+    patch: Partial<Omit<MedicationRecord, 'id'>>
+  ): Promise<boolean> => {
     if (isAuthenticated) {
       const res = await vitecareApi.updateMedication(id, patch);
       if (!res.ok) {
         const errRes = res as { ok: false; error: string };
         setGlobalError(errRes.error);
-        return;
+        return false;
       }
+      setGlobalError('');
       setState((prev) => ({
         ...prev,
         medications: prev.medications.map((m) => (m.id === id ? res.data.medication : m)),
       }));
       await refreshTimelineIfSignedIn();
-      return;
+      return true;
     }
     setState((prev) => ({
       ...prev,
       medications: prev.medications.map((m) => (m.id === id ? { ...m, ...patch } : m)),
     }));
+    return true;
   };
 
   const handleToggleMedication = async (id: string) => {
@@ -839,46 +859,50 @@ export default function App() {
     await refreshTimelineIfSignedIn();
   };
 
-  const handleAddHistoryRecord = async (record: Omit<MedicalHistoryItem, 'id'>) => {
+  const handleAddHistoryRecord = async (record: Omit<MedicalHistoryItem, 'id'>): Promise<boolean> => {
     if (isAuthenticated) {
       const res = await vitecareApi.addMedicalHistory(record);
       if (!res.ok) {
         const errRes = res as { ok: false; error: string };
         setGlobalError(errRes.error);
-        return;
+        return false;
       }
+      setGlobalError('');
       setState((prev) => ({ ...prev, history: [res.data.item, ...prev.history] }));
       await refreshTimelineIfSignedIn();
-      return;
+      return true;
     }
     setState((prev) => ({
       ...prev,
       history: [{ id: `hist-${Date.now()}`, ...record }, ...prev.history],
     }));
+    return true;
   };
 
   const handleUpdateHistoryRecord = async (
     id: string,
     patch: Partial<Omit<MedicalHistoryItem, 'id'>>
-  ) => {
+  ): Promise<boolean> => {
     if (isAuthenticated) {
       const res = await vitecareApi.updateMedicalHistory(id, patch);
       if (!res.ok) {
         const errRes = res as { ok: false; error: string };
         setGlobalError(errRes.error);
-        return;
+        return false;
       }
+      setGlobalError('');
       setState((prev) => ({
         ...prev,
         history: prev.history.map((h) => (h.id === id ? res.data.item : h)),
       }));
       await refreshTimelineIfSignedIn();
-      return;
+      return true;
     }
     setState((prev) => ({
       ...prev,
       history: prev.history.map((h) => (h.id === id ? { ...h, ...patch } : h)),
     }));
+    return true;
   };
 
   const handleDeleteHistoryRecord = async (id: string) => {
@@ -894,46 +918,50 @@ export default function App() {
     await refreshTimelineIfSignedIn();
   };
 
-  const handleAddTestResult = async (record: Omit<TestResultRecord, 'id'>) => {
+  const handleAddTestResult = async (record: Omit<TestResultRecord, 'id'>): Promise<boolean> => {
     if (isAuthenticated) {
       const res = await vitecareApi.addTestResult(record);
       if (!res.ok) {
         const errRes = res as { ok: false; error: string };
         setGlobalError(errRes.error);
-        return;
+        return false;
       }
+      setGlobalError('');
       setState((prev) => ({ ...prev, testResults: [res.data.testResult, ...prev.testResults] }));
       await refreshTimelineIfSignedIn();
-      return;
+      return true;
     }
     setState((prev) => ({
       ...prev,
       testResults: [{ id: `lab-${Date.now()}`, ...record }, ...prev.testResults],
     }));
+    return true;
   };
 
   const handleUpdateTestResult = async (
     id: string,
     patch: Partial<Omit<TestResultRecord, 'id'>>
-  ) => {
+  ): Promise<boolean> => {
     if (isAuthenticated) {
       const res = await vitecareApi.updateTestResult(id, patch);
       if (!res.ok) {
         const errRes = res as { ok: false; error: string };
         setGlobalError(errRes.error);
-        return;
+        return false;
       }
+      setGlobalError('');
       setState((prev) => ({
         ...prev,
         testResults: prev.testResults.map((t) => (t.id === id ? res.data.testResult : t)),
       }));
       await refreshTimelineIfSignedIn();
-      return;
+      return true;
     }
     setState((prev) => ({
       ...prev,
       testResults: prev.testResults.map((t) => (t.id === id ? { ...t, ...patch } : t)),
     }));
+    return true;
   };
 
   const handleDeleteTestResult = async (id: string) => {
@@ -1140,9 +1168,11 @@ export default function App() {
     return (
       <div className="min-h-dvh bg-[#FFF9F6] text-[#2A1F1D] flex items-center justify-center p-6">
         <div className="max-w-sm w-full text-center space-y-4">
-          <div className="w-12 h-12 mx-auto rounded-2xl bg-[#C44736] text-white flex items-center justify-center font-bold text-lg shadow-xs">
-            V
-          </div>
+          <img
+            src="/icon-192.png"
+            alt="Vitecare"
+            className="w-16 h-16 mx-auto rounded-2xl shadow-xs bg-white object-contain"
+          />
           <p className="text-[16px] font-semibold text-[#2A1F1D]">
             {slowBoot || connectionStatus.wakingServer
               ? 'Waking Vitecare server…'
@@ -1172,6 +1202,8 @@ export default function App() {
       <ErrorBoundary>
         <WelcomeOnboarding
           profile={state.profile}
+          isOffline={!connectionStatus.online || (!connectionStatus.serverReachable && !connectionStatus.wakingServer)}
+          onRetryConnection={() => void syncPendingAndRefresh()}
           onCompleteGuest={(updatedProfile) =>
             setState((prev) => ({ ...prev, profile: updatedProfile }))
           }

@@ -15,9 +15,12 @@ import android.util.Log;
 import android.webkit.CookieManager;
 import android.webkit.JavascriptInterface;
 import android.webkit.RenderProcessGoneDetail;
+import android.webkit.WebSettings;
 import android.webkit.WebView;
+import android.net.Uri;
 import androidx.core.app.ActivityCompat;
 import androidx.core.content.ContextCompat;
+import androidx.core.splashscreen.SplashScreen;
 import com.getcapacitor.BridgeActivity;
 import com.getcapacitor.WebViewListener;
 import com.google.firebase.FirebaseApp;
@@ -85,11 +88,32 @@ public class MainActivity extends BridgeActivity {
                 return "";
             }
         }
+
+        @JavascriptInterface
+        public void openExternalUrl(String rawUrl) {
+            if (rawUrl == null || rawUrl.trim().isEmpty()) return;
+            try {
+                Uri uri = Uri.parse(rawUrl.trim());
+                if (!"https".equalsIgnoreCase(uri.getScheme())) return;
+                Intent intent = new Intent(Intent.ACTION_VIEW, uri);
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                startActivity(intent);
+            } catch (Exception ex) {
+                Log.w(TAG, "Unable to open external URL", ex);
+            }
+        }
     }
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
+        SplashScreen.installSplashScreen(this);
+        try {
+            CookieManager.getInstance().setAcceptCookie(true);
+        } catch (Throwable t) {
+            Log.w(TAG, "Unable to pre-enable CookieManager", t);
+        }
         super.onCreate(savedInstanceState);
+        setTheme(R.style.AppTheme_NoActionBar);
         configureWebViewAndCookies();
         ensureNotificationChannel();
         requestNotificationPermissionIfNeeded();
@@ -144,6 +168,10 @@ public class MainActivity extends BridgeActivity {
             WebView webView = getBridge().getWebView();
             if (webView == null) return;
 
+            WebSettings settings = webView.getSettings();
+            settings.setDomStorageEnabled(true);
+            settings.setDatabaseEnabled(true);
+
             CookieManager cookieManager = CookieManager.getInstance();
             cookieManager.setAcceptCookie(true);
             cookieManager.setAcceptThirdPartyCookies(webView, true);
@@ -153,6 +181,9 @@ public class MainActivity extends BridgeActivity {
             getBridge().addWebViewListener(new WebViewListener() {
                 @Override
                 public void onPageLoaded(WebView view) {
+                    runOnUiThread(() ->
+                        view.evaluateJavascript("window.dispatchEvent(new CustomEvent('vitecareNativeReady'));", null)
+                    );
                     if (pendingToken != null && !pendingToken.isEmpty()) {
                         dispatchTokenToWeb(pendingToken);
                     }

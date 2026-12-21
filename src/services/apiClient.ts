@@ -49,25 +49,26 @@ import type { SafeOfflineSyncOp } from './offlineSync';
 // native Capacitor Android also mirrors the opaque token in Android MODE_PRIVATE SharedPreferences.
 let inMemorySessionToken: string | null = null;
 let inMemoryAdminToken: string | null = null;
-let nativeTokenRestored = false;
 
-function ensureNativeSessionTokenRestored(): void {
-  if (nativeTokenRestored || inMemorySessionToken) return;
-  nativeTokenRestored = true;
-  if (!isNativeCapacitorRuntime()) return;
+export function ensureNativeSessionTokenRestored(): boolean {
+  if (inMemorySessionToken) return true;
+  if (!isNativeCapacitorRuntime()) {
+    return false;
+  }
   try {
     const stored = getNativeBridge()?.getStoredSessionToken?.();
     if (stored && stored.trim().length > 0) {
       inMemorySessionToken = stored.trim();
+      return true;
     }
   } catch {
     // Ignore bridge access errors
   }
+  return Boolean(inMemorySessionToken);
 }
 
 export function setInMemorySessionToken(token: string | null): void {
   inMemorySessionToken = token;
-  nativeTokenRestored = true;
   if (!isNativeCapacitorRuntime()) return;
   try {
     const bridge = getNativeBridge();

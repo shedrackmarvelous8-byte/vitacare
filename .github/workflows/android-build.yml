@@ -7,6 +7,9 @@ on:
     branches: [ "main", "master" ]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build-debug-apk:
     runs-on: ubuntu-latest
@@ -24,8 +27,10 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - name: Run TypeScript typecheck & lint
-        run: npm run lint
+      - name: Run TypeScript typecheck & ESLint
+        run: |
+          npm run lint
+          npx eslint .
 
       - name: Run backend & unit test suite
         run: npm test
@@ -36,8 +41,18 @@ jobs:
           VITE_API_BASE_URL: https://vitacare-zcob.onrender.com
           VITE_GOOGLE_MAPS_API_KEY: ${{ secrets.VITE_GOOGLE_MAPS_API_KEY }}
 
+      - name: Verify production bundle uses live Render backend without localhost leaks
+        run: |
+          test -s dist/index.html
+          grep -q 'vitacare-zcob.onrender.com' dist/assets/*.js
+          ! grep -rnE 'http://localhost|127\.0\.0\.1|10\.0\.2\.2' dist/index.html dist/assets/
+
       - name: Sync web build to Capacitor Android
-        run: npx cap sync android
+        run: |
+          npx cap sync android
+          test -s android/app/src/main/assets/public/index.html
+          test -s android/app/src/main/assets/capacitor.config.json
+          grep -q 'vitacare-zcob.onrender.com' android/app/src/main/assets/public/assets/*.js
 
       - name: Set up JDK 21
         uses: actions/setup-java@v4
@@ -60,14 +75,57 @@ jobs:
           cd android
           ./gradlew assembleDebug --no-daemon --stacktrace
 
-      - name: Verify Debug APK artifact
+      - name: Stage and verify Vitecare-Android-Debug.apk & Vitecare-Android-Debug.zip
         run: |
-          test -s android/app/build/outputs/apk/debug/app-debug.apk
-          ls -lh android/app/build/outputs/apk/debug/app-debug.apk
+          rm -rf release-output /tmp/apk-verify
+          mkdir -p release-output /tmp/apk-verify
+          cp android/app/build/outputs/apk/debug/app-debug.apk release-output/Vitecare-Android-Debug.apk
+          test -s release-output/Vitecare-Android-Debug.apk
+          unzip -t release-output/Vitecare-Android-Debug.apk
+          "$ANDROID_HOME/build-tools/37.0.0/apksigner" verify --verbose release-output/Vitecare-Android-Debug.apk
+          "$ANDROID_HOME/build-tools/37.0.0/aapt2" dump badging release-output/Vitecare-Android-Debug.apk | head -n 15
+          python3 -c "import zipfile; z=zipfile.ZipFile('release-output/Vitecare-Android-Debug.zip','w',compression=zipfile.ZIP_DEFLATED,compresslevel=9,allowZip64=False); z.write('release-output/Vitecare-Android-Debug.apk', arcname='Vitecare-Android-Debug.apk'); z.close()"
+          unzip -t release-output/Vitecare-Android-Debug.zip
+          unzip -l release-output/Vitecare-Android-Debug.zip
+          unzip -q release-output/Vitecare-Android-Debug.zip -d /tmp/apk-verify
+          cmp -s /tmp/apk-verify/Vitecare-Android-Debug.apk release-output/Vitecare-Android-Debug.apk
+          python3 -c "import zipfile; z=zipfile.ZipFile('release-output/Vitecare-Android-Debug.zip'); assert z.testzip() is None; assert z.namelist() == ['Vitecare-Android-Debug.apk']"
+          ls -lh release-output/
 
-      - name: Upload Vitecare Debug APK Artifact
+      - name: Upload direct Vitecare-Android-Debug.apk artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Vitecare-Debug-APK
-          path: android/app/build/outputs/apk/debug/app-debug.apk
+          name: Vitecare-Android-Debug.apk
+          path: release-output/Vitecare-Android-Debug.apk
+          compression-level: 0
+          if-no-files-found: error
           retention-days: 30
+
+      - name: Upload verified Vitecare-Android-Debug.zip artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Vitecare-Android-Debug.zip
+          path: release-output/Vitecare-Android-Debug.zip
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish direct APK and verified ZIP to GitHub Release
+        if: github.event_name != 'pull_request'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if gh release view android-debug-latest >/dev/null 2>&1; then
+            gh release upload android-debug-latest \
+              release-output/Vitecare-Android-Debug.apk \
+              release-output/Vitecare-Android-Debug.zip \
+              --clobber
+          else
+            gh release create android-debug-latest \
+              release-output/Vitecare-Android-Debug.apk \
+              release-output/Vitecare-Android-Debug.zip \
+              --prerelease \
+              --title "Vitecare 2.0 Android Debug Build" \
+              --notes "Direct APK download (Vitecare-Android-Debug.apk) and unzip-t verified ZIP archive (Vitecare-Android-Debug.zip) connected to https://vitacare-zcob.onrender.com."
+          fi
