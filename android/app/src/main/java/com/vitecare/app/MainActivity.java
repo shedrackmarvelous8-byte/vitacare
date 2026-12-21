@@ -1101,19 +1101,26 @@ public class MainActivity extends BridgeActivity {
 
             // Handle WebView audio & geolocation permission callbacks while keeping Capacitor's BridgeWebChromeClient features
             webView.setWebChromeClient(new BridgeWebChromeClient(getBridge()) {
+                private void forwardPermissionRequest(PermissionRequest req) {
+                    super.onPermissionRequest(req);
+                }
+
                 @Override
                 public void onPermissionRequest(final PermissionRequest request) {
                     runOnUiThread(() -> {
                         if (request == null) return;
+                        String[] resources = request.getResources();
                         boolean wantsAudio = false;
-                        for (String res : request.getResources()) {
-                            if (PermissionRequest.RESOURCE_AUDIO_CAPTURE.equals(res)) {
-                                wantsAudio = true;
-                                break;
+                        if (resources != null) {
+                            for (String res : resources) {
+                                if (PermissionRequest.RESOURCE_AUDIO_CAPTURE.equals(res)) {
+                                    wantsAudio = true;
+                                    break;
+                                }
                             }
                         }
                         if (!wantsAudio) {
-                            super.onPermissionRequest(request);
+                            forwardPermissionRequest(request);
                             return;
                         }
                         if (ContextCompat.checkSelfPermission(MainActivity.this, Manifest.permission.RECORD_AUDIO)
